@@ -1,3 +1,52 @@
+## [1.9.4] - 2026-11-29
+
+### Added
+
+- **`server.shutdown: { delay, timeout }`**, in milliseconds, defaults `0` and `2000`. On SIGINT or SIGTERM the app goes on accepting and serving for `delay`, which is the time a load balancer or a Kubernetes Service needs to take the instance out of rotation. Then the listener closes and requests in flight get `timeout` to finish; the process exits as soon as they have. The same two settings govern a single process and every worker of `performance.clustering`, threads and processes alike: the primary waits one second longer than `timeout` before it ends the workers still running. With the defaults the timings are those of earlier releases, 2 seconds for requests and 3 for workers. `timeout` also bounds an `app.close()` your own code calls.
+- **`app.onShutdown(fn)` and `app.isShuttingDown`.** The hooks run when the signal arrives, with its name, while the app is still serving, and `app.isShuttingDown` is `true` from then on. A readiness route that answers 503 while it is true tells the balancer to stop sending. In a clustered app every worker is told as soon as the primary has the signal.
+- **`server.ssl.ticketKeys`**: 48 random bytes, as a `Buffer` or as base64 or hex text, shared by the listeners that should resume each other's TLS sessions. Without it every worker and replica makes its own keys, and a client that reconnects resumes only when it reaches the same one. Applied on every server; `app.reloadTLS()` takes new keys. A value that is not 48 bytes stops start-up with an error that names the key and not the value.
+- **`app.getEngineStats()`**: the native engine's figures for the calling thread. Connections open and resting, bytes held in buffers against the thread's part of `server.limits.memoryBudget`, the connections the budget closed (while a request was arriving, for data that had stopped moving, as they were accepted) and, on Linux, loop turns that ran out of time. `null` on the Node.js and HTTP/2 servers.
+- **`moro_engine_*` series in `middleware.prometheus()`** on the native engine: `moro_engine_connections`, `moro_engine_connections_resting`, `moro_engine_buffer_bytes`, `moro_engine_buffer_limit_bytes`, `moro_engine_connections_closed_total{reason="shed"|"evicted"|"refused"}`, `moro_engine_loop_turns_cut_total` and `moro_engine_loop_sockets_waiting`. `includeEngineMetrics: false` leaves them out.
+- **A warning while the engine is closing connections to stay within its memory budget**, at most one a minute: how many, of which kind, and what the thread holds against its part of the budget. Such a connection reaches no handler, no middleware and no access log, so until now nothing said it had happened.
+
+### Changed
+
+- **`@morojs/engine` is required at 1.2.6 or later**, one patch on from the 1.2.5 described next. On Linux, a thread that is crowded or behind on its reading closes a connection as it is accepted, with a reset and no response, when the connection arrives with more than 16 KiB already sent and such arrivals already hold a quarter of the thread's part for kernel buffers. A connection that brings 16 KiB or less is never refused this way, so ordinary requests and health checks get in through a flood. See the [engine 1.2.6 notes](https://github.com/Moro-JS/engine/releases/tag/v1.2.6).
+- **The native engine applies `server.ssl.crl` and `server.ssl.maxVersion`.** Both used to be left out there, with a start-up warning. With `crl` set, a client whose certificate a list names is refused during the handshake, as on the Node.js servers, and `app.reloadTLS()` puts a new list in force without a restart. `sigalgs` and `honorCipherOrder: false` are the two keys the engine still does not apply, and the warning names only those.
+- **An app that registers no jobs starts no leader election.** No lock file is created and nothing is written every heartbeat. `app.getSchedulerHealth()` reports `healthy` with the message `No jobs registered`, and `app.getJobStats().isLeader` is `false` there. A job registered later starts the election then.
+- **`@morojs/engine` is required at 1.2.5 or later** (it was 1.2.4). On Linux the engine now also bounds what the kernel queues for a server's connections to read: twice `server.limits.memoryBudget`, a quarter of the process's memory when it is not set. While a thread's connections fit in that with the kernel's own receive buffer each (8,192 connections in a 4 GiB container, 131,072 with 64 GiB), nothing changes. Past that, each connection's kernel receive buffer is set to its part, 64 KiB down to 16 KiB, and raised again when connections have gone. See the [engine 1.2.5 notes](https://github.com/Moro-JS/engine/releases/tag/v1.2.5).
+- **A connection that is owed more than 16 KiB of response and takes none of it for half a second is closed while its thread holds twice its part of the buffer budget**, the one owed most first. A client that reads, at any speed, is not closed.
+- **On a crowded server, a body larger than the connection's receive buffer from a client on the same host arrives a buffer at a time**, about five a second. This starts past four connections per MiB of the process's memory and does not affect clients on a network or requests that fit the buffer. Raise `server.limits.memoryBudget`, or have a same-host reverse proxy keep a pool of upstream connections, if this applies to you.
+- docs: update configuration and security defaults for memory budget handling in @morojs/engine 1.2.5
+
+### Fixed
+
+- **A cron job's `timezone` was ignored.** The option was accepted and the expression was read on the clock of the process, so `'0 9 * * 5'` with `timezone: 'America/Denver'` ran at 09:00 UTC in a UTC container. It runs at 09:00 in Denver now, whatever the zone of the host, and the zone given as `cronSchedule(expression, zone)` is honoured too (the job's `timezone` option wins when both are given). Clock changes are followed as they happen: a wall time that a change skips does not run that day, and one that occurs twice runs twice. A job with no `timezone` runs on the clock of the process, as before. A name that is not a time zone is warned about when the job is registered, and the job runs on the clock of the process.
+- **An expired job leader lock was taken over by every instance that found it** (file strategy). Processes that started together after a leader had been killed all became leader, and each ran every scheduled job. Exactly one of them takes the lock over now.
+- **A leader that had lost its lock ran the next scheduled job anyway**, beside the new leader. Before each scheduled run the leader reads the lock again; if the lock no longer names it, it steps down and the job does not run there.
+- **`gracefulShutdown: false` did not stop signal handlers being installed in a worker process your own code forks with `node:cluster`.** It does now, as in a single process. The workers of `performance.clustering` keep their handlers: their primary's SIGTERM is how they are closed.
+- **`listen()`'s callback never ran in a worker process your own code forks with `node:cluster`** when `performance.clustering` was on.
+
+### MoroJS 1.9.4
+
+- Cron jobs run in the time zone they name, a shutdown can serve on for a while and wait longer for its requests, one instance takes over a dead job leader's lock, and the native engine applies three more TLS settings and reports what its memory budget closes.
+- The native engine moves to 1.2.5, which keeps a server alive under connection floods on hosts with memory to spare.
+
+### Docs
+
+- Time zones for cron jobs, what leader election does when a leader goes, and "a cron job runs at the wrong hour" (`docs/JOBS_GUIDE.md`).
+- `server.shutdown`, the shutdown sequence step by step, and a Kubernetes example (`docs/CONFIGURATION_REFERENCE.md`, `docs/API.md`, `docs/PERFORMANCE.md`).
+- Which `server.ssl` key each server applies, revoked client certificates, session tickets across workers and replicas (`docs/CONFIGURATION_REFERENCE.md`, `docs/HTTP_ENGINE_GUIDE.md`, `docs/SECURITY_DEFAULTS.md`).
+- Seeing what the memory budget does: the warning, `app.getEngineStats()` field by field, and the `moro_engine_*` series (`docs/CONFIGURATION_REFERENCE.md`, `docs/PERFORMANCE.md`).
+- What `server.limits.memoryBudget` governs with engine 1.2.5 (`docs/CONFIGURATION_REFERENCE.md`, `docs/SECURITY_DEFAULTS.md`).
+
+### Upgrading
+
+- A cron job that sets `timezone` moves to that zone's wall clock, `'UTC'` on a host that is not on UTC included. If such a job ran at the hour you wanted only because the option was ignored, remove the option or change the expression.
+- On the native engine, `server.ssl.crl` and `server.ssl.maxVersion` are now in force. Once any revocation list is given, a client certificate is accepted only when the list of every CA in its chain is among them, so give the lists of intermediate CAs too.
+- Code that reads `app.getJobStats().isLeader` in an app with no jobs gets `false`.
+- `npm install @morojs/moro@1.9.4`. Nothing is removed or renamed, and no setting needs to change.
+
 ## [1.9.3] - 2026-11-27
 
 ### Added
