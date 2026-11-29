@@ -67,8 +67,12 @@ describe('Prometheus metrics endpoint - integration', () => {
       expect(body).toMatch(/^moro_engine_connections_resting \d+$/m);
       expect(body).toMatch(/^moro_engine_buffer_bytes \d+$/m);
       expect(body).toMatch(/^moro_engine_buffer_limit_bytes [1-9]\d*$/m);
+      // Totals count from when the process started, across every server it
+      // has run: a number, not necessarily zero
       for (const reason of ['shed', 'evicted', 'refused']) {
-        expect(body).toContain(`moro_engine_connections_closed_total{reason="${reason}"} 0`);
+        expect(body).toMatch(
+          new RegExp(`^moro_engine_connections_closed_total\\{reason="${reason}"\\} \\d+$`, 'm')
+        );
       }
       expect(body).toMatch(/^moro_engine_loop_turns_cut_total \d+$/m);
       expect(body).toMatch(/^moro_engine_loop_sockets_waiting \d+$/m);

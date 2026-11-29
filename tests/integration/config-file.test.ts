@@ -1,6 +1,14 @@
 // Integration Test - Config File Loading
 import { describe, it, expect, beforeEach, afterEach, afterAll, jest } from '@jest/globals';
-import { writeFileSync, unlinkSync, existsSync, mkdtempSync, mkdirSync, rmSync } from 'fs';
+import {
+  writeFileSync,
+  unlinkSync,
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  realpathSync,
+} from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { createApp, middleware } from '../../src/index.js';
@@ -561,7 +569,9 @@ describe('Config File Integration', () => {
           expect(said()).toHaveLength(1);
           expect(said()[0]).toContain(`configuration file ${found}`);
           expect(said()[0]).toContain(process.cwd());
-          expect(said()[0]).toContain(scriptStartedWith as string);
+          // The script is named by its real path: started through a link
+          // (node_modules/.bin), it is the file the link points at
+          expect(said()[0]).toContain(realpathSync(scriptStartedWith as string));
           expect(said()[0]).toContain('MORO_CONFIG_FILE');
         } finally {
           log.mockRestore();
