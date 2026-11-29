@@ -5,6 +5,11 @@ import { resetConfig } from '../../src/core/config/index.js';
 import { UnifiedRouter } from '../../src/core/routing/unified-router.js';
 import { closeApp, createTestPort } from '../setup.js';
 import { engineLoadable } from './engine-test-utils.js';
+import { loadNativeEngine } from '../../src/core/utilities/package-utils.js';
+
+// The engine's figures come from an engine that keeps a buffer budget; an
+// older one has none to add.
+const engineFigures = loadNativeEngine()?.capabilities?.bufferBudget === true;
 
 describe('Prometheus metrics endpoint - integration', () => {
   let app: Moro;
@@ -47,7 +52,7 @@ describe('Prometheus metrics endpoint - integration', () => {
   // The native engine's own figures: the connections it holds, the buffer
   // budget and what it closed to stay within it. They are the engine's, so a
   // Node.js server has none to show.
-  (engineLoadable ? it : it.skip)(
+  (engineFigures ? it : it.skip)(
     "adds the native engine's figures when the app is served by it",
     async () => {
       await app.use(middleware.prometheus());

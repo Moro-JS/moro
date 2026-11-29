@@ -16,6 +16,10 @@ import * as net from 'net';
 // responseLimits; an older engine has no such limit to enforce.
 const responseLimits = loadNativeEngine()?.capabilities?.responseLimits === true;
 const itResponseLimits = responseLimits ? it : it.skip;
+// An engine that keeps no buffer budget has no figures to report:
+// app.getEngineStats() is null there.
+const bufferBudget = loadNativeEngine()?.capabilities?.bufferBudget === true;
+const itBufferBudget = bufferBudget ? it : it.skip;
 
 const testPort = () => createTestPort();
 const listen = (app: any, port: number) =>
@@ -171,81 +175,92 @@ describeEngine('Native engine configurable limits (over the wire)', () => {
   // What the budget closes reaches no handler: app.getEngineStats() is where
   // an application sees it. Six clients each leave 600 KB of a request body
   // half sent, against a budget that has room for one such request.
-  it('app.getEngineStats() reports the connections, the bytes held and what the budget closed', async () => {
-    const port = testPort();
-    app = await createApp({
-      logger: { level: 'fatal' },
-      server: {
-        engine: 'moro',
-        bodySizeLimit: '1mb',
-        maxUploadSize: '1mb',
-        limits: { memoryBudget: '1mb', wsMaxMessageSize: '64kb' },
-      },
-    });
-    app.post('/upload', (req: any) => ({ ok: true }));
-    await listen(app, port);
+  itBufferBudget(
+    'app.getEngineStats() reports the connections, the bytes held and what the budget closed',
+    async () => {
+      const port = testPort();
+      app = await createApp({
+        logger: { level: 'fatal' },
+        server: {
+          engine: 'moro',
+          bodySizeLimit: '1mb',
+          maxUploadSize: '1mb',
+          limits: { memoryBudget: '1mb', wsMaxMessageSize: '64kb' },
+        },
+      });
+      app.post('/upload', (req: any) => ({ ok: true }));
+      await listen(app, port);
 
-    const idle = app.getEngineStats();
-    expect(idle.connections).toEqual({ open: 0, resting: 0 });
-    expect(idle.memoryBudget.held).toBe(0);
-    // The share is never below the largest message the server accepts: here
-    // one request, head and body (uploads and WebSocket messages are capped
-    // at or below it in this configuration)
-    expect(idle.memoryBudget.limit).toBeGreaterThanOrEqual(1024 * 1024);
-    expect(idle.memoryBudget.limit).toBeLessThan(2 * 1024 * 1024);
-    const before = idle.memoryBudget.shed;
+      const idle = app.getEngineStats();
+      expect(idle.connections).toEqual({ open: 0, resting: 0 });
+      expect(idle.memoryBudget.held).toBe(0);
+      // The share is never below the largest message the server accepts: here
+      // one request, head and body (uploads and WebSocket messages are capped
+      // at or below it in this configuration)
+      expect(idle.memoryBudget.limit).toBeGreaterThanOrEqual(1024 * 1024);
+      expect(idle.memoryBudget.limit).toBeLessThan(2 * 1024 * 1024);
+      const before = idle.memoryBudget.shed;
 
-    const sockets: net.Socket[] = [];
-    const answers: string[] = [];
-    try {
-      await Promise.all(
-        Array.from({ length: 6 }, (_, i) => {
-          return new Promise<void>((resolve, reject) => {
-            const socket = net.connect(port, '127.0.0.1', () => {
-              socket.write(
-                'POST /upload HTTP/1.1\r\nHost: t\r\nContent-Type: text/plain\r\n' +
-                  'Content-Length: 900000\r\n\r\n'
-              );
-              socket.write(Buffer.alloc(600 * 1024, 0x61), () => resolve());
+      const sockets: net.Socket[] = [];
+      const answers: string[] = [];
+      try {
+        await Promise.all(
+          Array.from({ length: 6 }, (_, i) => {
+            return new Promise<void>((resolve, reject) => {
+              const socket = net.connect(port, '127.0.0.1', () => {
+                socket.write(
+                  'POST /upload HTTP/1.1\r\nHost: t\r\nContent-Type: text/plain\r\n' +
+                    'Content-Length: 900000\r\n\r\n'
+                );
+                socket.write(Buffer.alloc(600 * 1024, 0x61), () => resolve());
+              });
+              answers[i] = '';
+              socket.on('data', d => (answers[i] += d.toString('latin1')));
+              socket.on('error', () => resolve());
+              sockets.push(socket);
             });
-            answers[i] = '';
-            socket.on('data', d => (answers[i] += d.toString('latin1')));
-            socket.on('error', () => resolve());
-            sockets.push(socket);
-          });
-        })
-      );
+          })
+        );
 
-      // The engine reads what was sent and closes the connections it has no
-      // room for where their reads end
-      const deadline = Date.now() + 5000;
-      let stats = app.getEngineStats();
-      while (stats.memoryBudget.shed === before && Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 25));
-        stats = app.getEngineStats();
+        // The engine reads what was sent and closes the connections it has no
+        // room for where their reads end
+        const deadline = Date.now() + 5000;
+        let stats = app.getEngineStats();
+        while (stats.memoryBudget.shed === before && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 25));
+          stats = app.getEngineStats();
+        }
+
+        expect(stats.memoryBudget.shed).toBeGreaterThan(before);
+        expect(stats.memoryBudget.held).toBeGreaterThan(0);
+        expect(stats.memoryBudget.held).toBeLessThanOrEqual(stats.memoryBudget.limit);
+        expect(stats.connections.open).toBeGreaterThan(0);
+        expect(stats.connections.open).toBeLessThanOrEqual(6);
+        // A connection closed for the budget was told so: every 503 a client
+        // read is one the total counts
+        await new Promise(resolve => setTimeout(resolve, 250));
+        const told = answers.filter(a => a.startsWith('HTTP/1.1 503')).length;
+        expect(told).toBeGreaterThan(0);
+        expect(app.getEngineStats().memoryBudget.shed - before).toBeGreaterThanOrEqual(told);
+      } finally {
+        for (const socket of sockets) socket.destroy();
       }
-
-      expect(stats.memoryBudget.shed).toBeGreaterThan(before);
-      expect(stats.memoryBudget.held).toBeGreaterThan(0);
-      expect(stats.memoryBudget.held).toBeLessThanOrEqual(stats.memoryBudget.limit);
-      expect(stats.connections.open).toBeGreaterThan(0);
-      expect(stats.connections.open).toBeLessThanOrEqual(6);
-      // A connection closed for the budget was told so: every 503 a client
-      // read is one the total counts
-      await new Promise(resolve => setTimeout(resolve, 250));
-      const told = answers.filter(a => a.startsWith('HTTP/1.1 503')).length;
-      expect(told).toBeGreaterThan(0);
-      expect(app.getEngineStats().memoryBudget.shed - before).toBeGreaterThanOrEqual(told);
-    } finally {
-      for (const socket of sockets) socket.destroy();
     }
-  });
+  );
 
-  it('app.getEngineStats() is null on the Node.js server', async () => {
+  it('app.getEngineStats() is null on the Node.js server, and on an engine that keeps no budget', async () => {
     app = await createApp({ logger: { level: 'fatal' }, server: { engine: 'node' } });
     await listen(app, testPort());
 
     expect(app.getServerKind().server).toBe('node');
+    expect(app.getEngineStats()).toBeNull();
+
+    if (bufferBudget) return;
+    await closeApp(app);
+    resetConfig();
+    app = await createApp({ logger: { level: 'fatal' }, server: { engine: 'moro' } });
+    await listen(app, testPort());
+    expect(app.getServerKind().server).toBe('engine');
     expect(app.getEngineStats()).toBeNull();
   });
 

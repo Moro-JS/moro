@@ -174,6 +174,13 @@ const TLS_BACKENDS: Array<{
 // engine has no option for them: its listener runs without them, and the
 // start-up warning names them with the other keys it does not apply.
 const engineTlsPolicy = loadNativeEngine()?.capabilities?.tlsPolicy === true;
+// `maxVersion` and `crl` came to the engine together (tlsCrl), and
+// `ticketKeys` with the release that brought TLS reload (tlsReload). On an
+// engine older than that the key is not applied, so what it does is asserted
+// on the Node.js servers only.
+const engineTlsCrl = loadNativeEngine()?.capabilities?.tlsCrl === true;
+const engineTicketKeys = loadNativeEngine()?.capabilities?.tlsReload === true;
+const backendsWith = (onEngine: boolean) => TLS_BACKENDS.filter(b => b.id !== 'engine' || onEngine);
 
 describe('server.ssl policy on every server', () => {
   let app: any;
@@ -288,7 +295,7 @@ describe('server.ssl policy on every server', () => {
   });
 
   it('accepts no TLS 1.3 when maxVersion is TLSv1.2', async () => {
-    for (const backend of TLS_BACKENDS) {
+    for (const backend of backendsWith(engineTlsCrl)) {
       const port = await boot(backend, { maxVersion: 'TLSv1.2' });
       const tls13 = await tlsProbe(port, { alpn: backend.alpn, minVersion: 'TLSv1.3' });
       const tls12 = await tlsProbe(port, { alpn: backend.alpn });
@@ -308,8 +315,9 @@ describe('server.ssl policy on every server', () => {
     const valid = { key: fixture('client.key'), cert: fixture('client.pem') };
     const revoked = { key: fixture('client-revoked.key'), cert: fixture('client-revoked.pem') };
 
+    const backends = backendsWith(engineTlsCrl);
     const seen: Record<string, unknown> = {};
-    for (const backend of TLS_BACKENDS) {
+    for (const backend of backends) {
       let port = await boot(backend, mtls);
       const without = {
         valid: (await tlsProbe(port, { alpn: backend.alpn, ...valid })).ok,
@@ -327,7 +335,7 @@ describe('server.ssl policy on every server', () => {
       seen[backend.id] = { without, withList };
     }
 
-    for (const backend of TLS_BACKENDS) {
+    for (const backend of backends) {
       expect({ backend: backend.id, ...(seen[backend.id] as object) }).toEqual({
         backend: backend.id,
         without: { valid: true, revoked: true },
@@ -340,7 +348,7 @@ describe('server.ssl policy on every server', () => {
     const mtls = { ca: fixture('client-ca.pem'), requestCert: true, rejectUnauthorized: true };
     const revoked = { key: fixture('client-revoked.key'), cert: fixture('client-revoked.pem') };
 
-    for (const backend of TLS_BACKENDS) {
+    for (const backend of backendsWith(engineTlsCrl)) {
       const port = await boot(backend, mtls);
       const before = (await tlsProbe(port, { alpn: backend.alpn, ...revoked })).ok;
       await app.reloadTLS({ ...inlineSSL(), crl: fixture('client-ca.crl.pem') });
@@ -444,8 +452,9 @@ describe('server.ssl.ticketKeys', () => {
 
   for (const version of ['TLSv1.3', 'TLSv1.2']) {
     it(`a session made with one listener is resumed by another that has the same keys (${version})`, async () => {
+      const backends = backendsWith(engineTicketKeys);
       const seen: Record<string, unknown> = {};
-      for (const backend of TLS_BACKENDS) {
+      for (const backend of backends) {
         const first = await boot(backend, { ticketKeys: KEYS });
         // The same keys, in the text form an environment variable carries
         const sameKeys = await boot(backend, { ticketKeys: KEYS.toString('base64') });
@@ -460,7 +469,7 @@ describe('server.ssl.ticketKeys', () => {
         while (apps.length > 0) await closeApp(apps.pop());
       }
 
-      for (const backend of TLS_BACKENDS) {
+      for (const backend of backends) {
         expect({ backend: backend.id, ...(seen[backend.id] as object) }).toEqual({
           backend: backend.id,
           sameListener: true,
@@ -472,7 +481,7 @@ describe('server.ssl.ticketKeys', () => {
   }
 
   it('keeps resuming sessions after the certificate is reloaded', async () => {
-    for (const backend of TLS_BACKENDS) {
+    for (const backend of backendsWith(engineTicketKeys)) {
       const port = await boot(backend, { ticketKeys: KEYS });
       const { session } = await connect(port, backend.alpn, 'TLSv1.3');
       await apps[0].reloadTLS(inlineSSL());
@@ -725,8 +734,13 @@ describe('server.ssl options and what applies them', () => {
       const hit = warnings().filter(m => m.includes('NOT applied by the native engine'));
       expect(hit).toHaveLength(1);
       expect(hit[0]).toContain('server.ssl.sigalgs');
-      for (const applied of ['maxVersion', 'honorCipherOrder', 'crl', 'ticketKeys']) {
+      for (const applied of ['honorCipherOrder', 'ticketKeys']) {
         expect(hit[0]).not.toContain(applied);
+      }
+      // An engine from before tlsCrl has no option for these two either
+      for (const key of ['server.ssl.maxVersion', 'server.ssl.crl']) {
+        if (engineTlsCrl) expect(hit[0]).not.toContain(key);
+        else expect(hit[0]).toContain(key);
       }
       if (engineTlsPolicy) {
         expect(hit[0]).not.toContain('ciphers');
