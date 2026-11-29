@@ -570,6 +570,29 @@ describe('Configuration System Validation', () => {
       }
     });
 
+    it('keeps server.shutdown.delay and .timeout as milliseconds, and leaves the section unset otherwise', () => {
+      expect(
+        loadConfigWithOptions({ server: { shutdown: { delay: 5000, timeout: 25000 } } }).server
+          .shutdown
+      ).toEqual({ delay: 5000, timeout: 25000 });
+      expect(
+        loadConfigWithOptions({ server: { shutdown: { timeout: 0 } } }).server.shutdown
+      ).toEqual({ timeout: 0 });
+      expect('shutdown' in loadConfig().server).toBe(false);
+    });
+
+    it('rejects a server.shutdown that is not an object of non-negative delays a timer can hold', () => {
+      for (const [shutdown, field] of [
+        [5000, /server\.shutdown/],
+        [null, /server\.shutdown/],
+        [{ delay: -1 }, /server\.shutdown\.delay/],
+        [{ timeout: 'soon' }, /server\.shutdown\.timeout/],
+        [{ timeout: 2 ** 31 }, /server\.shutdown\.timeout/],
+      ] as Array<[any, RegExp]>) {
+        expect(() => loadConfigWithOptions({ server: { shutdown } })).toThrow(field);
+      }
+    });
+
     it('rejects a non-boolean server.gracefulShutdown', () => {
       expect(() => loadConfigWithOptions({ server: { gracefulShutdown: 'never' as any } })).toThrow(
         /server\.gracefulShutdown/

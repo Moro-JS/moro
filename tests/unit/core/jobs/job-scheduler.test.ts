@@ -85,6 +85,96 @@ describe('JobScheduler', () => {
     });
   });
 
+  // A cron job runs at the wall-clock times of its zone, wherever it was
+  // named: the job's `timezone` option, or cronSchedule()'s second argument.
+  describe('Cron time zones', () => {
+    // The wall-clock hour and minute of `date` in `timeZone`
+    const clockIn = (timeZone: string, date: Date) =>
+      new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit' }).format(
+        date
+      );
+
+    it('schedules a job on the wall clock of its timezone option', () => {
+      for (const timezone of ['America/Denver', 'Asia/Tokyo', 'UTC', 'Asia/Kathmandu']) {
+        const id = scheduler.registerJob(
+          `at-nine-${timezone}`,
+          { type: 'cron', cron: '0 9 * * *' },
+          jest.fn(),
+          {
+            timezone,
+          }
+        );
+        expect({ timezone, nextRun: clockIn(timezone, scheduler.getJob(id).nextRun) }).toEqual({
+          timezone,
+          nextRun: '09:00',
+        });
+      }
+    });
+
+    it('schedules a job on the wall clock of the zone given to cronSchedule()', () => {
+      const { cronSchedule } = require('../../../../src/core/jobs/utils.js');
+
+      const id = scheduler.registerJob(
+        'tokyo',
+        cronSchedule('30 7 * * *', 'Asia/Tokyo'),
+        jest.fn()
+      );
+      expect(clockIn('Asia/Tokyo', scheduler.getJob(id).nextRun)).toBe('07:30');
+
+      // The job's own option wins over the schedule's zone
+      const both = scheduler.registerJob(
+        'denver',
+        cronSchedule('30 7 * * *', 'Asia/Tokyo'),
+        jest.fn(),
+        {
+          timezone: 'America/Denver',
+        }
+      );
+      expect(clockIn('America/Denver', scheduler.getJob(both).nextRun)).toBe('07:30');
+    });
+
+    it('keeps the zone for the runs that follow the first', async () => {
+      const id = scheduler.registerJob(
+        'every-minute',
+        { type: 'cron', cron: '0 9 * * *' },
+        jest.fn(),
+        {
+          timezone: 'Asia/Tokyo',
+        }
+      );
+      await scheduler.triggerJob(id);
+      const job = scheduler.getJob(id);
+      job.nextRun = (scheduler as any).calculateNextRun(job);
+      expect(clockIn('Asia/Tokyo', job.nextRun)).toBe('09:00');
+    });
+
+    it('runs a job with no timezone on the clock of the process', () => {
+      const id = scheduler.registerJob('local', { type: 'cron', cron: '0 9 * * *' }, jest.fn());
+      const nextRun = scheduler.getJob(id).nextRun;
+      expect([nextRun.getHours(), nextRun.getMinutes()]).toEqual([9, 0]);
+    });
+
+    it('warns about a timezone that is not one, and runs that job on the clock of the process', () => {
+      const warnings: string[] = [];
+      logger.warn = (message: string) => void warnings.push(message);
+
+      const id = scheduler.registerJob('typo', { type: 'cron', cron: '0 9 * * *' }, jest.fn(), {
+        timezone: 'America/Denvr',
+      });
+
+      const nextRun = scheduler.getJob(id).nextRun;
+      expect([nextRun.getHours(), nextRun.getMinutes()]).toEqual([9, 0]);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('Job "typo": timezone "America/Denvr" is not a time zone');
+      expect(warnings[0]).toContain('runs on the clock of the process');
+
+      // Said once, at registration, not at every run
+      const job = scheduler.getJob(id);
+      (scheduler as any).calculateNextRun(job);
+      expect(warnings).toHaveLength(1);
+    });
+  });
+
   describe('Job Execution', () => {
     it('should execute job and track state', async () => {
       const handler = jest.fn().mockResolvedValue('success');

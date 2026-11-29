@@ -4,6 +4,7 @@
 import { Moro as MoroCore } from './core/framework.js';
 import type { WebSocketNamespaceOptions } from './core/networking/websocket-adapter.js';
 import type { SSLConfigInput } from './core/http/utils/ssl-config.js';
+import type { EngineStats } from './core/http/utils/engine-stats.js';
 import { HttpRequest, HttpResponse } from './core/http/index.js';
 import type { Middleware } from './types/http.js';
 import { clearRepresentationHeaders } from './core/http/utils/response-headers.js';
@@ -497,6 +498,11 @@ export class Moro extends EventEmitter {
   private mailConfig?: any; // Store config for lazy initialization
   // User-registered shutdown hooks (run during close())
   private closeHooks: Array<() => any | Promise<any>> = [];
+  private shutdownHooks: Array<(signal: string) => any | Promise<any>> = [];
+  // Asked to stop, or closing (app.isShuttingDown)
+  private shuttingDown = false;
+  // The onShutdown hooks of the shutdown in progress
+  private shutdownBegun: Promise<void> | undefined = undefined;
   // User-registered global error handler
   private errorHandler?: (err: any, req: HttpRequest, res: HttpResponse) => any | Promise<any>;
   // Decorations applied to every request/response/app
@@ -1158,6 +1164,41 @@ export class Moro extends EventEmitter {
   onClose(fn: () => any | Promise<any>): this {
     this.closeHooks.push(fn);
     return this;
+  }
+
+  /**
+   * Register a hook for the moment the process is asked to stop (SIGINT or
+   * SIGTERM), called with the signal's name. Hooks run in registration order
+   * before the shutdown delay (`server.shutdown.delay`) begins, while the app
+   * is still accepting and serving: the place to deregister from service
+   * discovery or to start failing a readiness probe. `app.isShuttingDown` is
+   * already true. `onClose()` hooks run later, when the app closes.
+   *
+   * A hook that throws is logged and does not stop the shutdown. With
+   * clustering the hooks run in the primary and in every worker. They do not
+   * run for an `app.close()` the application calls itself, nor with
+   * `server.gracefulShutdown: false`.
+   *
+   * @example
+   * ```ts
+   * app.onShutdown(async signal => {
+   *   await registry.deregister(serviceId);
+   * });
+   * app.get('/ready', (req, res) => res.status(app.isShuttingDown ? 503 : 200).json({}));
+   * ```
+   */
+  onShutdown(fn: (signal: string) => any | Promise<any>): this {
+    this.shutdownHooks.push(fn);
+    return this;
+  }
+
+  /**
+   * True from the moment the process is asked to stop, or `app.close()` is
+   * called, until the app has closed. During `server.shutdown.delay` the app
+   * is still serving and this is how a route knows it is on its way out.
+   */
+  get isShuttingDown(): boolean {
+    return this.shuttingDown;
   }
 
   /**
@@ -2181,6 +2222,26 @@ export class Moro extends EventEmitter {
     return this.coreFramework.getServerKind();
   }
 
+  /**
+   * What the native engine reports about itself right now: the connections
+   * it holds, the buffer budget (`server.limits.memoryBudget`) with the
+   * totals of what it has closed to stay within it, and the event loop under
+   * load. Null when the app is served by the Node.js server or the HTTP/2
+   * server.
+   *
+   * The figures are those of the calling thread, for every engine server
+   * listening on it. In a clustered app each worker has its own, and the
+   * primary, which serves nothing, reports no connections.
+   *
+   * @example
+   * ```ts
+   * app.get('/internal/engine', () => app.getEngineStats());
+   * ```
+   */
+  getEngineStats(): EngineStats | null {
+    return this.coreFramework.getEngineStats();
+  }
+
   // Public API for accessing the DI container
   getContainer() {
     return this.coreFramework.getContainer();
@@ -2886,7 +2947,11 @@ export class Moro extends EventEmitter {
         tinfo ? { kind: 'thread', info: tinfo } : { kind: 'process' },
         hub,
         port,
-        host
+        host,
+        // A worker of Moro's own primary leaves listen()'s callback to the
+        // primary, which runs it once. A worker process the application
+        // forked itself has no such primary: the callback is its own.
+        hub ? undefined : callback
       );
       return;
     }
@@ -2927,6 +2992,8 @@ export class Moro extends EventEmitter {
       bindFailed: error => void this.emit('error', error),
       workerMessage: message => this.handleWorkerMessage(message),
       close: () => this.close(),
+      shutdown: signal => this.shutdownOnSignal(signal),
+      shutdownDeadlineMs: this.shutdownSettings().timeout + Moro.SHUTDOWN_MARGIN_MS,
     };
     this.clusterMember = member;
     joinCluster(member);
@@ -2957,7 +3024,8 @@ export class Moro extends EventEmitter {
     mode: { kind: 'thread'; info: ThreadWorkerInfo } | { kind: 'process' },
     hub: ClusterWorkerHub | null,
     port: number,
-    host?: string
+    host?: string,
+    callback?: () => void
   ): void {
     const label =
       mode.kind === 'thread' ? `Worker thread ${wt().threadId}` : `Worker ${process.pid}`;
@@ -3002,6 +3070,8 @@ export class Moro extends EventEmitter {
       // on its own once the engine's handles are gone. When this app alone
       // was closed in the primary, it is closed here and may listen again.
       link.onClose(async final => {
+        // onShutdown hooks started by the primary's notice finish first
+        if (this.shutdownBegun) await this.shutdownBegun;
         if (final) {
           this.eventBus.removeAllListeners();
           this.removeAllListeners();
@@ -3009,29 +3079,56 @@ export class Moro extends EventEmitter {
         await this.close();
       });
       link.onReopen(() => this.listen(port, host as string));
+      // The primary was asked to stop and will close this worker after the
+      // shutdown delay: app.isShuttingDown turns true and the onShutdown
+      // hooks run here too, while the worker serves on.
+      link.onDraining(signal => void this.beginShutdown(signal));
     }
-    if (mode.kind === 'process' && !this.workerSignalsInstalled) {
+    // A worker of Moro's own primary is stopped by the primary's SIGTERM, so
+    // its listeners are part of how the cluster closes. A worker process the
+    // application forked itself is run by signals alone, and
+    // server.gracefulShutdown: false leaves those to the application there
+    // as it does in a single process.
+    const ownsSignals = link !== null || this.config.server?.gracefulShutdown !== false;
+    if (mode.kind === 'process' && ownsSignals && !this.workerSignalsInstalled) {
       this.workerSignalsInstalled = true;
       // Graceful shutdown for worker: the same close() the single-process
       // and worker-thread paths run (onClose hooks, in-flight requests,
       // subsystems), then exit.
+      const { delay, timeout } = this.shutdownSettings();
       let closing = false;
-      const workerShutdown = () => {
+      let delayTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+      const workerShutdown = (signal: string) => {
         // Ctrl-C reaches the worker twice, once from the terminal and once
-        // as the primary's SIGTERM: the second one changes nothing.
+        // as the primary's SIGTERM: once closing, another changes nothing.
         if (closing) return;
+
+        // The first word of a shutdown, from a signal sent to this worker
+        // itself (Ctrl-C reaches the whole process group; an operator may
+        // signal one worker): serve on for the shutdown delay, as the
+        // primary does. A signal that arrives when the worker already knows
+        // - the primary's SIGTERM, after its own delay - closes it now.
+        if (!this.shuttingDown && delay > 0) {
+          void this.beginShutdown(signal);
+          this.logger.info(
+            `${label} serving for ${delay} ms more before it closes (server.shutdown.delay)`,
+            'Worker'
+          );
+          // Referenced: an event loop that empties must not end the delay
+          delayTimer = setTimeout(() => workerShutdown(signal), delay);
+          return;
+        }
+
         closing = true;
+        clearTimeout(delayTimer);
         this.logger.info(`${label} shutting down gracefully...`, 'Worker');
 
-        // The primary kills a worker that has not exited 3 s after it asked;
-        // a worker signalled directly holds itself to the same bound. The
-        // timer is referenced, so close() is not cut short by an event loop
-        // that happens to empty before it has finished.
-        setTimeout(() => process.exit(0), 3000);
-
-        // Clean up event listeners
-        this.eventBus.removeAllListeners();
-        this.removeAllListeners();
+        // The primary kills a worker that has not exited by the time
+        // requests in flight were given (server.shutdown.timeout) and a
+        // margin; a worker signalled directly holds itself to the same
+        // bound. The timer is referenced, so close() is not cut short by an
+        // event loop that happens to empty before it has finished.
+        setTimeout(() => process.exit(0), timeout + Moro.SHUTDOWN_MARGIN_MS);
 
         // The process is every clustered app's: it exits when the last of
         // them has closed.
@@ -3039,15 +3136,21 @@ export class Moro extends EventEmitter {
           Moro.processWorkerApps.delete(this);
           if (Moro.processWorkerApps.size === 0) process.exit(code);
         };
-        this.close().then(
-          () => closed(0),
-          () => closed(1)
-        );
+        // The onShutdown hooks first (a no-op when the primary's notice ran
+        // them already), then the listeners go and the app closes
+        void this.beginShutdown(signal).then(() => {
+          this.eventBus.removeAllListeners();
+          this.removeAllListeners();
+          return this.close().then(
+            () => closed(0),
+            () => closed(1)
+          );
+        });
       };
 
       // Handle worker shutdown signals
-      process.on('SIGTERM', workerShutdown);
-      process.on('SIGINT', workerShutdown);
+      process.on('SIGTERM', () => workerShutdown('SIGTERM'));
+      process.on('SIGINT', () => workerShutdown('SIGINT'));
     }
 
     if (mode.kind === 'process') Moro.processWorkerApps.add(this);
@@ -3099,6 +3202,7 @@ export class Moro extends EventEmitter {
         logErrorLines(this.logger, 'Failed to initialize GraphQL', error, 'GraphQL');
       });
       link?.ready();
+      callback?.();
     };
 
     const startWorkerListening = () => {
@@ -3173,7 +3277,62 @@ export class Moro extends EventEmitter {
    * This should be called in tests and during shutdown
    */
   private shutdownHandlersRegistered = false;
-  private isShuttingDown = false;
+  // An uncaught error is already being drained (server.handleUncaught)
+  private drainingAfterError = false;
+
+  // What the primary allows its workers beyond server.shutdown.timeout, and a
+  // worker process itself, before the worker is ended.
+  private static readonly SHUTDOWN_MARGIN_MS = 1000;
+  private static readonly DEFAULT_SHUTDOWN_TIMEOUT_MS = 2000;
+
+  /** server.shutdown, with its defaults: no delay, 2 s for requests in flight. */
+  private shutdownSettings(): { delay: number; timeout: number } {
+    const shutdown = (this.config.server as { shutdown?: { delay?: unknown; timeout?: unknown } })
+      ?.shutdown;
+    const ms = (value: unknown, fallback: number) =>
+      typeof value === 'number' && value >= 0 && Number.isFinite(value) ? value : fallback;
+    return {
+      delay: ms(shutdown?.delay, 0),
+      timeout: ms(shutdown?.timeout, Moro.DEFAULT_SHUTDOWN_TIMEOUT_MS),
+    };
+  }
+
+  /**
+   * The process was asked to stop: from here app.isShuttingDown is true, and
+   * the onShutdown hooks run, once, while the app still serves. Resolves when
+   * they have settled; a second call returns the same promise.
+   */
+  private beginShutdown(signal: string): Promise<void> {
+    this.shuttingDown = true;
+    this.shutdownBegun ??= (async () => {
+      for (const hook of this.shutdownHooks) {
+        try {
+          await hook(signal);
+        } catch (err) {
+          this.logger.error(`onShutdown hook failed: ${String(err)}`);
+        }
+      }
+    })();
+    return this.shutdownBegun;
+  }
+
+  /**
+   * A shutdown signal for this app: the onShutdown hooks, then
+   * server.shutdown.delay with the listener still open, then close().
+   */
+  private async shutdownOnSignal(signal: string): Promise<void> {
+    await this.beginShutdown(signal);
+    const { delay } = this.shutdownSettings();
+    if (delay > 0) {
+      this.logger.info(
+        `Serving for ${delay} ms more before the listener closes (server.shutdown.delay)`,
+        'Server'
+      );
+      // Referenced: nothing else may be holding the event loop by now
+      await new Promise<void>(resolve => setTimeout(resolve, delay));
+    }
+    await this.close();
+  }
   // Per-instance opt-in uncaught-error listeners (removed by close()).
   private processListeners: Array<[string, (...args: any[]) => void]> = [];
 
@@ -3210,7 +3369,7 @@ export class Moro extends EventEmitter {
       Moro.holdEventLoopUntilExit();
       const instances = Array.from(Moro.activeInstances);
       instances[0]?.logger.info(`Received ${signal}, shutting down gracefully...`, 'Server');
-      Promise.allSettled(instances.map(inst => inst.close()))
+      Promise.allSettled(instances.map(inst => inst.shutdownOnSignal(signal)))
         .then(() => process.exit(code))
         .catch(() => process.exit(1));
     };
@@ -3255,11 +3414,11 @@ export class Moro extends EventEmitter {
   }
 
   private drainAndExit(code: number): void {
-    if (this.isShuttingDown) {
+    if (this.drainingAfterError) {
       process.exit(code);
       return;
     }
-    this.isShuttingDown = true;
+    this.drainingAfterError = true;
     Moro.holdEventLoopUntilExit();
     this.close()
       .then(() => process.exit(code))
@@ -3278,6 +3437,9 @@ export class Moro extends EventEmitter {
 
   async close(): Promise<void> {
     this.logger.debug('Closing Moro application...');
+    this.shuttingDown = true;
+    // How long requests in flight get once the listener has closed
+    const { timeout: drainTimeout } = this.shutdownSettings();
 
     // No longer the current app while another one is open; this router's
     // rate-limit counters go with the listener. Routes registered from here
@@ -3388,7 +3550,9 @@ export class Moro extends EventEmitter {
             await Promise.race([
               new Promise<void>(resolve => {
                 const closed = () => resolve();
-                const returned = httpServer.close(closed);
+                // The engine server drains for as long as it is told; the
+                // Node servers take no argument and are bounded below
+                const returned = httpServer.close(closed, drainTimeout);
                 if (typeof returned?.then === 'function') returned.then(closed, closed);
               }),
               new Promise<void>(resolve => {
@@ -3399,7 +3563,7 @@ export class Moro extends EventEmitter {
                     // best-effort force-close
                   }
                   resolve();
-                }, 2000); // 2 second grace period
+                }, drainTimeout); // server.shutdown.timeout (2 s by default)
               }),
             ]);
           } finally {
@@ -3456,6 +3620,10 @@ export class Moro extends EventEmitter {
     } catch {
       // Ignore cleanup errors
     }
+
+    // Closed: an app that listens again starts a new life
+    this.shuttingDown = false;
+    this.shutdownBegun = undefined;
 
     this.logger.debug('Moro application closed successfully');
   }

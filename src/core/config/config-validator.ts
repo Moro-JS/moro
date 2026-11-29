@@ -7,7 +7,11 @@
 
 import { AppConfig, OriginFunction } from '../../types/config.js';
 import { createFrameworkLogger } from '../logger/index.js';
-import { unappliedSSLKeys, unappliedSSLKeysWarning } from '../http/utils/ssl-config.js';
+import {
+  readTicketKeys,
+  unappliedSSLKeys,
+  unappliedSSLKeysWarning,
+} from '../http/utils/ssl-config.js';
 import { compileTrustProxy } from '../http/utils/trust-proxy.js';
 import { DEFAULT_REQUEST_TIMEOUT_MS, parseSizeToBytes } from '../http/utils/size.js';
 
@@ -219,6 +223,27 @@ function validateServerConfig(config: any, path: string) {
   if (config.handleUncaught !== undefined) {
     result.handleUncaught = validateBoolean(config.handleUncaught, `${path}.handleUncaught`);
   }
+  // How long a shutdown serves on (delay) and waits for requests in flight
+  // (timeout), in ms. Both are timer delays: at most what a timer can hold.
+  if (config.shutdown !== undefined) {
+    if (typeof config.shutdown !== 'object' || config.shutdown === null) {
+      throw new ConfigValidationError(
+        `${path}.shutdown`,
+        config.shutdown,
+        'object',
+        'shutdown must be an object: { delay, timeout }'
+      );
+    }
+    result.shutdown = {};
+    for (const key of ['delay', 'timeout'] as const) {
+      if (config.shutdown[key] !== undefined) {
+        result.shutdown[key] = validateNumber(config.shutdown[key], `${path}.shutdown.${key}`, {
+          min: 0,
+          max: 2_147_483_647,
+        });
+      }
+    }
+  }
 
   // The oldest spelling of engine: 'uws'. Accepted for the same reason and
   // handled in the same place.
@@ -370,6 +395,20 @@ function validateSSLConfig(config: any, path: string) {
   }
   // PEM, as a string, a Buffer or a list of them: passed through whole
   if (config.crl !== undefined) result.crl = config.crl;
+  // Session-ticket keys: 48 bytes, or their base64 / hex text. Kept as the
+  // bytes; the message of a wrong value names the key and not the value.
+  if (config.ticketKeys !== undefined && config.ticketKeys !== null) {
+    try {
+      result.ticketKeys = readTicketKeys(config.ticketKeys, `${path}.ticketKeys`);
+    } catch (error) {
+      throw new ConfigValidationError(
+        `${path}.ticketKeys`,
+        '[redacted]',
+        '48 bytes (Buffer, base64 or hex)',
+        error instanceof Error ? error.message : String(error)
+      );
+    }
+  }
 
   const hasKey = Boolean(result.key || result.keyFile || result.key_file_name);
   const hasCert = Boolean(result.cert || result.certFile || result.cert_file_name);

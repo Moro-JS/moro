@@ -78,7 +78,7 @@ app.listen(3000);
 - **Cron Expressions**: Standard 5-field cron syntax + macros
 - **Interval-Based**: Simple interval strings (`'5m'`, `'1h'`, `'30s'`)
 - **One-Time Jobs**: Schedule for a specific date/time
-- **Timezone Support**: Run jobs in any timezone
+- **Timezone Support**: Run a cron job on the wall clock of any time zone
 
 ## Schedule Formats
 
@@ -121,6 +121,42 @@ const futureDate = new Date('2025-12-25T00:00:00Z');
 app.job('task3', oneTimeAt(futureDate), handler);
 ```
 
+### Time zones
+
+The five fields of a cron expression name wall-clock times. Which wall clock
+is the job's `timezone`: an IANA time zone name such as `'America/Denver'`,
+`'Asia/Tokyo'` or `'UTC'`.
+
+```typescript
+// 9:00 on Fridays in Denver: 16:00 UTC in winter, 15:00 UTC in summer,
+// whatever the time zone of the server
+app.job('weekly-email', '0 9 * * 5', sendWeeklyEmail, { timezone: 'America/Denver' });
+
+// The same zone, given with the schedule
+app.job('weekly-email', cronSchedule('0 9 * * 5', 'America/Denver'), sendWeeklyEmail);
+```
+
+- **No `timezone`:** the fields are read on the clock of the process, which
+  is its `TZ` environment variable, or the host's zone without one. In a
+  container that is usually UTC, and on a laptop it is not, so name the zone
+  for any job whose hour matters.
+- **Both given:** the job's `timezone` option wins over the zone given to
+  `cronSchedule()`.
+- **A name that is not a time zone** (`'America/Denvr'`) cannot be honoured:
+  the job is registered, runs on the clock of the process, and a warning
+  names the job and the value when it is registered.
+- **Clock changes** are followed minute by minute, as they happen. A wall
+  time that a change skips does not occur that day, and the job does not run
+  for it: `'30 2 * * *'` in `America/Denver` does not run on the night
+  clocks go forward. A wall time that occurs twice runs twice:
+  `'30 1 * * *'` runs at both 01:30s on the night clocks go back. An hourly
+  job runs 23 and 25 times on those two days. Schedule a daily job outside
+  the hour that changes (in most zones, away from 01:00 to 03:00) when it
+  must run exactly once a day.
+
+Interval schedules (`'5m'`) and one-time schedules have no time zone: an
+interval counts from when the job is scheduled, and a `Date` is an instant.
+
 ## Configuration
 
 ### Basic Configuration
@@ -154,8 +190,24 @@ const app = await createApp({
 });
 ```
 
+Leader election starts with the first job. An app that registers none takes
+no lock: no lock file is created, nothing is written every heartbeat, and
+`app.getSchedulerHealth()` reports `healthy` with the message
+`No jobs registered` (`app.getJobStats().isLeader` is `false` there: there is
+nothing to lead). A job registered after `listen()` starts the election
+then.
+
 The `'file'` strategy elects one leader among processes that share the lock
-file: one host, or several hosts on a shared volume. For instances that share
+file: one host, or several hosts on a shared volume. The lock is created
+exclusively, and a lock whose leader has gone (no heartbeat for
+`lockTimeout`) is taken over by exactly one of the instances that find it,
+so processes that start together after a crash do not both lead. Before each
+scheduled run the leader reads the lock again and runs the job only if the
+lock still names it; an instance that has lost the lock (after a stall longer
+than `lockTimeout`, say) steps down there instead of running the job beside
+the new leader. A leader that closes (`app.close()`, SIGINT/SIGTERM) removes
+its lock; one that is killed leaves it, and it is taken over once it has
+expired. For instances that share
 nothing but a Redis server, use the `'redis'` strategy and hand it a connected
 client, either ioredis or node-redis 4+:
 
@@ -518,6 +570,13 @@ app.job(
 3. Check leader election: `app.getJobStats().isLeader`
 4. Check circuit breaker: `app.getJobHealth(jobId).circuitBreakerState`
 
+### A Cron Job Runs at the Wrong Hour
+
+`app.getJobHealth(jobId).nextRun` is the next run as an instant. Without a
+`timezone` the expression is read on the clock of the process, which differs
+between a UTC container and a developer's machine: give the job a `timezone`
+(see [Time zones](#time-zones)).
+
 ### High Memory Usage
 
 1. Enable memory monitoring in config
@@ -538,7 +597,7 @@ The job system is built with production-grade components:
 - **JobScheduler**: Main scheduler with priority queue and concurrency control
 - **JobExecutor**: Handles retries, timeouts, circuit breakers, memory monitoring
 - **JobStateManager**: Manages job state, history, and crash recovery
-- **LeaderElection**: Distributed leader election for clustered deployments. With built-in clustering (`performance.clustering`) the scheduler runs once, in the cluster primary; workers never schedule jobs (worker threads and worker processes alike)
+- **LeaderElection**: Distributed leader election for clustered deployments. With built-in clustering (`performance.clustering`) the scheduler runs once, in the cluster primary; workers never schedule jobs (worker threads and worker processes alike). Worker processes that your own code forks with `node:cluster` (or that PM2 starts in cluster mode) each run the app whole, so each takes part in the election and one of them leads
 - **JobHealthChecker**: Monitors job health and provides status information
 
 All components emit events for full observability and can be independently configured.

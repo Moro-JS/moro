@@ -84,5 +84,41 @@ openssl req -x509 -new -key ed448.key -days "$DAYS" \
   -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
   -out ed448.pem
 
-rm -f localhost.csr rsa.csr alt.csr san-localhost.ext san-alt.ext ca.srl
+# --- client certificates (mutual TLS and ssl.crl tests) ------------------------
+# A client CA, its key discarded like the server CA's, and two client leaves
+# under it, one of them revoked by that CA's CRL.
+cat > client.ext <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature
+extendedKeyUsage=clientAuth
+EOF
+openssl ecparam -name prime256v1 -genkey -noout -out "$WORK/client-ca.key"
+openssl req -x509 -new -key "$WORK/client-ca.key" -days "$DAYS" -sha256 \
+  -subj "/CN=MoroJS Test Client CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -out client-ca.pem
+for leaf in client client-revoked; do
+  openssl ecparam -name prime256v1 -genkey -noout -out "$leaf.key"
+  openssl req -new -key "$leaf.key" -subj "/CN=test-$leaf" -out "$leaf.csr"
+  openssl x509 -req -in "$leaf.csr" -CA client-ca.pem -CAkey "$WORK/client-ca.key" \
+    -CAserial "$WORK/client-ca.srl" -CAcreateserial \
+    -days "$DAYS" -sha256 -extfile client.ext -out "$leaf.pem"
+done
+# The client CA's CRL: it lists client-revoked.pem.
+: > "$WORK/index.txt"
+echo 01 > "$WORK/crlnumber"
+cat > "$WORK/crl.cnf" <<EOF
+[ca]
+default_ca = client_ca
+[client_ca]
+database = $WORK/index.txt
+crlnumber = $WORK/crlnumber
+default_md = sha256
+default_crl_days = $DAYS
+EOF
+openssl ca -config "$WORK/crl.cnf" -cert client-ca.pem -keyfile "$WORK/client-ca.key" -revoke client-revoked.pem
+openssl ca -config "$WORK/crl.cnf" -cert client-ca.pem -keyfile "$WORK/client-ca.key" -gencrl -out client-ca.crl.pem
+
+rm -f localhost.csr rsa.csr alt.csr client.csr client-revoked.csr san-localhost.ext san-alt.ext client.ext ca.srl
 echo "done - fixture PKI regenerated (the CA key was discarded)"

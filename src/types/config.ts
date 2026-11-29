@@ -48,10 +48,10 @@ export interface SSLConfig {
   /**
    * Handshake policy. Each key means what it means to Node's
    * `tls.createSecureContext()` and is applied by the Node.js HTTPS server
-   * and the HTTP/2 server as written. The native engine applies `ciphers`
-   * and `ecdhCurve`; `maxVersion`, `honorCipherOrder`, `sigalgs` and `crl`
-   * have no engine equivalent and are named in a start-up warning when set
-   * on it.
+   * and the HTTP/2 server as written. The native engine applies `maxVersion`,
+   * `ciphers`, `ecdhCurve` and `crl`. It always uses the server's cipher
+   * order, and has no option for `sigalgs`: `honorCipherOrder: false` and
+   * `sigalgs` are named in a start-up warning when set on it.
    */
   maxVersion?: 'TLSv1.2' | 'TLSv1.3';
   /** Cipher list; names starting with `TLS_` select the TLS 1.3 suites. */
@@ -62,8 +62,25 @@ export interface SSLConfig {
   ecdhCurve?: string;
   /** Signature algorithms, colon-separated. */
   sigalgs?: string;
-  /** Certificate revocation list(s), PEM. */
+  /**
+   * Certificate revocation list(s), PEM, for client certificates
+   * (`requestCert`). With any given, a client certificate is accepted only
+   * when the list of every CA in its chain is here and does not name it.
+   */
   crl?: string | Buffer | Array<string | Buffer>;
+  /**
+   * Session-ticket keys, as Node's `tls.createServer({ ticketKeys })`: 48
+   * bytes of random data, given as a Buffer or as their base64 (64
+   * characters, `openssl rand -base64 48`) or hex (96 characters) text.
+   *
+   * Left out, every listener makes its own keys, so a client that reconnects
+   * resumes its TLS session only when it reaches the same process and
+   * thread. Give every cluster worker and every replica the same value and a
+   * session made with one is resumed by any of them. Treat it as a secret
+   * and replace it on a schedule (a restart, or `app.reloadTLS()` given the
+   * certificate material and the new value). Applied by every server.
+   */
+  ticketKeys?: Buffer | Uint8Array | string;
   /**
    * Which TLS library the native engine terminates TLS with. Default: 'auto'.
    *
@@ -86,6 +103,25 @@ export interface SSLConfig {
    * `app.reloadTLS()` after each change.
    */
   watch?: boolean | { debounceMs?: number };
+}
+
+/** How the app stops: on SIGINT/SIGTERM, and in `app.close()`. */
+export interface ServerShutdownConfig {
+  /**
+   * Milliseconds to go on accepting and serving after SIGINT or SIGTERM,
+   * before the listener closes. Default: 0. `app.isShuttingDown` is true for
+   * the whole of it and `app.onShutdown()` hooks have run, so a readiness
+   * route can answer 503 while a load balancer takes the instance out of
+   * rotation. Applies to a signal only: `app.close()` closes at once.
+   */
+  delay?: number;
+  /**
+   * Milliseconds the requests in flight get to finish once the listener has
+   * closed; connections still open after that are closed. Default: 2000.
+   * Applies to a signal and to `app.close()`, on one process and on every
+   * worker of a cluster.
+   */
+  timeout?: number;
 }
 
 /** Per-phase receive timeouts (ms). An explicit 0 disables that timeout. */
@@ -239,6 +275,8 @@ export interface ServerConfig {
    * when the host application owns the process signals.
    */
   gracefulShutdown?: boolean;
+  /** How long a shutdown serves on, and how long it waits for requests in flight. */
+  shutdown?: ServerShutdownConfig;
   /**
    * Also drain and exit(1) on an uncaught exception or unhandled rejection.
    * Default: false.

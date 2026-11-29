@@ -694,7 +694,7 @@ app.listen(0, () => {
 
 #### app.close()
 
-Stops the app and resolves when it has stopped. `onClose` hooks run first, then cluster workers (if any) are closed, then the job scheduler, the gRPC server and the HTTP server, then queues and mail. Requests in flight get 2 seconds to finish before their connections are closed; cluster workers get 3 seconds before the primary ends them. SIGINT and SIGTERM call it for you (`server.gracefulShutdown`).
+Stops the app and resolves when it has stopped. `onClose` hooks run first, then cluster workers (if any) are closed, then the job scheduler, the gRPC server and the HTTP server, then queues and mail. Requests in flight get `server.shutdown.timeout` (2 seconds by default) to finish before their connections are closed; cluster workers get one second more than that before the primary ends them. SIGINT and SIGTERM call it for you (`server.gracefulShutdown`), after `server.shutdown.delay` when one is set.
 
 ```typescript
 app.onClose(async () => {
@@ -703,6 +703,21 @@ app.onClose(async () => {
 
 await app.close();
 ```
+
+#### app.onShutdown(fn) and app.isShuttingDown
+
+`app.onShutdown(fn)` registers a hook for the moment the process is asked to stop (SIGINT or SIGTERM). Hooks are called with the signal's name, in registration order, before the shutdown delay ([`server.shutdown.delay`](./CONFIGURATION_REFERENCE.md#server-section)) begins and while the app is still serving. `app.isShuttingDown` is `true` from that moment (and during an `app.close()` your own code calls) until the app has closed.
+
+```typescript
+app.onShutdown(async signal => {
+  await registry.deregister(serviceId); // while requests are still answered
+});
+
+// A readiness probe that fails as soon as the app knows it is going
+app.get('/ready', (req, res) => res.status(app.isShuttingDown ? 503 : 200).json({}));
+```
+
+A hook that throws is logged and the shutdown goes on. With clustering the hooks run in the primary and in every worker. They do not run for an `app.close()` you call yourself (use `onClose` for what must happen at every close), nor with `server.gracefulShutdown: false`.
 
 #### app.reloadTLS(ssl?)
 
@@ -714,6 +729,25 @@ await app.reloadTLS({ keyFile: '/etc/tls/new.key', certFile: '/etc/tls/new.crt' 
 ```
 
 `server.ssl.watch: true` does this automatically when the files change on disk (the directory is watched, so an ACME client's rename or a Kubernetes secret's symlink swap is caught; changes are debounced and unchanged bytes ignored). With clustering, each worker watches and reloads its own listener.
+
+The policy keys, the CA and `server.ssl.ticketKeys` carry over unless the update names them, so an update can also put a new revocation list or new session-ticket keys in force: `await app.reloadTLS({ keyFile, certFile, crl })`.
+
+#### app.getEngineStats()
+
+What the native engine reports about itself at that moment, or `null` when the Node.js server or the HTTP/2 server is serving: the connections it holds, what its buffers hold against [`server.limits.memoryBudget`](./CONFIGURATION_REFERENCE.md#server-section), and the totals of the connections it has closed to stay within that budget. Those connections reach no handler and no access log, so this is where an application sees them (`middleware.prometheus()` exports the same figures, and a warning is logged while it happens).
+
+```typescript
+app.get('/internal/engine', () => app.getEngineStats());
+// {
+//   connections: { open: 212, resting: 180 },
+//   memoryBudget: { held: 1048576, limit: 536870912, shed: 0, evicted: 0, refused: 0,
+//                   socketLimit: 1073741824, receiveBuffer: 0, unreadAtAccept: 0 },
+//   loop: { cut: 0, waiting: 0 },
+//   requestStates: { pooled: 12, bytes: 49152 }
+// }
+```
+
+The figures are those of the calling thread. In a clustered app each worker has its own, and the primary, which serves nothing, reports no connections. The type is exported as `EngineStats`; every field is described in the [Configuration Reference](./CONFIGURATION_REFERENCE.md#server-section).
 
 ### Documentation
 

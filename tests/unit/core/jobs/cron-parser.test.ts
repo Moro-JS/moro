@@ -311,4 +311,230 @@ describe('CronParser', () => {
       expect(CronParser.validate('70-80 * * * *').valid).toBe(false);
     });
   });
+
+  // An expression names wall-clock times. Which wall clock is the job's
+  // `timezone`; without one it is the clock of the process.
+  describe('Time zones', () => {
+    // Every run in [from, to), as ISO minutes
+    const runs = (expression: string, timezone: string | undefined, from: string, to: string) => {
+      const parser = new CronParser(expression, timezone);
+      const out: string[] = [];
+      let at = new Date(Date.parse(from) - 60_000);
+      for (;;) {
+        at = parser.getNextRun(at).next;
+        if (at.getTime() >= Date.parse(to)) return out;
+        out.push(at.toISOString().slice(0, 16) + 'Z');
+      }
+    };
+
+    // The same answers whatever the zone of the process
+    it('reads the fields on the wall clock of the given zone', () => {
+      // Friday 9:00 in Denver is 16:00 UTC in winter, 15:00 in summer
+      expect(
+        new CronParser('0 9 * * 5', 'America/Denver')
+          .getNextRun(new Date('2026-11-29T12:00:00Z'))
+          .next.toISOString()
+      ).toBe('2026-12-04T16:00:00.000Z');
+      expect(
+        runs('0 9 * * *', 'America/Denver', '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z')
+      ).toEqual(['2026-12-01T16:00Z']);
+      expect(
+        runs('0 9 * * *', 'America/Denver', '2026-07-01T00:00:00Z', '2026-07-02T00:00:00Z')
+      ).toEqual(['2026-07-01T15:00Z']);
+      expect(
+        runs('0 9 * * *', 'Asia/Tokyo', '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z')
+      ).toEqual(['2026-12-01T00:00Z']);
+      // 'UTC' is a zone like any other, not a synonym for the process clock
+      expect(runs('0 9 * * *', 'UTC', '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z')).toEqual([
+        '2026-12-01T09:00Z',
+      ]);
+      // A zone forty-five minutes off the hour
+      expect(
+        runs('0 9 * * *', 'Asia/Kathmandu', '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z')
+      ).toEqual(['2026-12-01T03:15Z']);
+    });
+
+    it('follows clock changes as they happen', () => {
+      // Clocks go forward in Denver on 2027-03-14: 02:30 does not occur
+      expect(
+        runs('30 2 * * *', 'America/Denver', '2027-03-13T00:00:00Z', '2027-03-16T00:00:00Z')
+      ).toEqual(['2027-03-13T09:30Z', '2027-03-15T08:30Z']);
+      // and back on 2026-11-01: 01:30 occurs twice
+      expect(
+        runs('30 1 * * *', 'America/Denver', '2026-10-31T00:00:00Z', '2026-11-03T00:00:00Z')
+      ).toEqual([
+        '2026-10-31T07:30Z',
+        '2026-11-01T07:30Z',
+        '2026-11-01T08:30Z',
+        '2026-11-02T08:30Z',
+      ]);
+      // An hourly job runs for every hour the day has: 25, then 23
+      expect(
+        runs('0 * * * *', 'America/Denver', '2026-11-01T06:00:00Z', '2026-11-02T06:59:00Z')
+      ).toHaveLength(25);
+      expect(
+        runs('0 * * * *', 'America/Denver', '2027-03-14T07:00:00Z', '2027-03-15T05:59:00Z')
+      ).toHaveLength(23);
+    });
+
+    // The zone of the process must not change the answer for a job that
+    // names its zone, and is the answer for a job that names none. A process
+    // has one zone for its whole life, so each is a process of its own.
+    it('gives a zoned schedule the same runs in any process zone, and an unzoned one the process clock', () => {
+      const { execFileSync } = require('child_process');
+      const path = require('path');
+      // As a file: URL, which is what an import of an absolute path needs
+      // on Windows
+      const parserFile = require('url').pathToFileURL(
+        path.resolve(__dirname, '../../../../src/core/jobs/cron-parser.ts')
+      ).href;
+      const script = `
+        import { CronParser } from ${JSON.stringify(parserFile)};
+        const next = (expression, zone, from) =>
+          new CronParser(expression, zone).getNextRun(new Date(from)).next.toISOString();
+        console.log(JSON.stringify({
+          zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          denver: next('0 9 * * 5', 'America/Denver', '2026-11-29T12:00:00Z'),
+          denverFallBack: new CronParser('30 1 * * *', 'America/Denver')
+            .getNextRuns(3, new Date('2026-10-31T12:00:00Z')).map(d => d.toISOString()),
+          utc: next('0 9 * * *', 'UTC', '2026-11-30T12:00:00Z'),
+          unzoned: next('0 9 * * *', undefined, '2026-11-30T12:00:00Z'),
+        }));
+      `;
+      const inZone = (TZ: string) =>
+        JSON.parse(
+          execFileSync(process.execPath, [require.resolve('tsx/cli'), '-e', script], {
+            env: { ...process.env, TZ },
+            encoding: 'utf8',
+          })
+        );
+
+      const nineInTheMorning = {
+        UTC: '2026-12-01T09:00:00.000Z',
+        'America/New_York': '2026-11-30T14:00:00.000Z',
+        'Asia/Tokyo': '2026-12-01T00:00:00.000Z',
+      };
+      for (const [zone, unzoned] of Object.entries(nineInTheMorning)) {
+        expect(inZone(zone)).toEqual({
+          zone,
+          denver: '2026-12-04T16:00:00.000Z',
+          denverFallBack: [
+            '2026-11-01T07:30:00.000Z',
+            '2026-11-01T08:30:00.000Z',
+            '2026-11-02T08:30:00.000Z',
+          ],
+          utc: '2026-12-01T09:00:00.000Z',
+          unzoned,
+        });
+      }
+    }, 30000);
+
+    it('reads no zone, and an empty name, as the clock of the process', () => {
+      const from = new Date('2026-11-30T12:00:00Z');
+      const unzoned = new CronParser('0 9 * * *');
+
+      expect(unzoned.getTimezone()).toBeUndefined();
+      expect(unzoned.getNextRun(from).next.getHours()).toBe(9);
+      expect(unzoned.getNextRun(from).next.getMinutes()).toBe(0);
+      expect(new CronParser('0 9 * * *', '').getNextRun(from).next).toEqual(
+        unzoned.getNextRun(from).next
+      );
+    });
+
+    it('refuses a name that is not a time zone', () => {
+      expect(() => new CronParser('0 9 * * *', 'Mars/Olympus_Mons')).toThrow(
+        /Invalid timezone "Mars\/Olympus_Mons"/
+      );
+      expect(new CronParser('0 9 * * *', 'America/Denver').getTimezone()).toBe('America/Denver');
+    });
+
+    // The search jumps over days and hours no field names. Its answers must
+    // be those of a walk over every minute, including across clock changes,
+    // in zones whose changes are not a whole hour or do not fall on the hour.
+    it('finds the runs a minute-by-minute walk finds', () => {
+      const WEEKDAY = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+      const walk = (expression: string, timeZone: string, from: number, to: number) => {
+        const schedule = new CronParser(expression).getSchedule();
+        const format = new Intl.DateTimeFormat('en-US', {
+          timeZone,
+          hourCycle: 'h23',
+          weekday: 'short',
+          month: 'numeric',
+          day: 'numeric',
+          hour: 'numeric',
+          minute: 'numeric',
+        });
+        const out: number[] = [];
+        for (let t = from; t < to; t += 60_000) {
+          const p = Object.fromEntries(format.formatToParts(t).map(x => [x.type, x.value]));
+          if (
+            schedule.minutes.includes(+p.minute) &&
+            schedule.hours.includes(+p.hour % 24) &&
+            schedule.daysOfMonth.includes(+p.day) &&
+            schedule.months.includes(+p.month) &&
+            schedule.daysOfWeek.includes(WEEKDAY[p.weekday])
+          ) {
+            out.push(t);
+          }
+        }
+        return out;
+      };
+      const search = (expression: string, timeZone: string, from: number, to: number) => {
+        const parser = new CronParser(expression, timeZone);
+        const out: number[] = [];
+        let at = new Date(from - 60_000);
+        for (;;) {
+          at = parser.getNextRun(at).next;
+          if (at.getTime() >= to) return out;
+          out.push(at.getTime());
+        }
+      };
+
+      const DAY = 24 * 60 * 60_000;
+      // Four days around a change of clocks in each zone
+      const windows: Array<[string, string]> = [
+        ['America/Denver', '2027-03-14T00:00:00Z'], // forward an hour at 02:00
+        ['America/Denver', '2026-11-01T00:00:00Z'], // back an hour at 02:00
+        ['Europe/London', '2027-03-28T00:00:00Z'], // forward at 01:00 UTC
+        ['Australia/Lord_Howe', '2026-10-03T12:00:00Z'], // forward half an hour
+        ['Australia/Lord_Howe', '2027-04-03T12:00:00Z'], // back half an hour
+        ['America/Santiago', '2026-09-06T00:00:00Z'], // forward at midnight
+        ['Asia/Kathmandu', '2026-06-01T00:00:00Z'], // no changes, UTC+5:45
+      ];
+      const expressions = [
+        '* * * * *',
+        '*/7 * * * *',
+        '30 2 * * *',
+        '15,45 0-3 * * *',
+        '0 0 * * *',
+        '59 23 * * *',
+        '0 9 * * 1-5',
+        '5 4 1,15 * *',
+        '0 */6 * 3,4,10,11 0',
+      ];
+      for (const [zone, around] of windows) {
+        const from = Date.parse(around) - 2 * DAY;
+        const to = Date.parse(around) + 2 * DAY;
+        for (const expression of expressions) {
+          expect({ zone, expression, runs: search(expression, zone, from, to) }).toEqual({
+            zone,
+            expression,
+            runs: walk(expression, zone, from, to),
+          });
+        }
+      }
+    });
+
+    it('finds a run that is years away, and gives up on one that never comes', () => {
+      const from = new Date('2026-12-01T00:00:00Z');
+      for (const zone of [undefined, 'America/Denver']) {
+        const leapDay = new CronParser('0 0 29 2 *', zone).getNextRun(from).next;
+        expect(leapDay.getTime()).toBeGreaterThan(Date.parse('2028-02-28T00:00:00Z'));
+        expect(leapDay.getTime()).toBeLessThan(Date.parse('2028-03-01T12:00:00Z'));
+        expect(() => new CronParser('0 0 31 2 *', zone).getNextRun(from)).toThrow(
+          /Could not find next run time/
+        );
+      }
+    });
+  });
 });

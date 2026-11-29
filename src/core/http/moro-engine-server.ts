@@ -69,6 +69,12 @@ import {
 } from './utils/response-headers.js';
 import { LazyEventEmitter } from './utils/lazy-event-emitter.js';
 import { InflightRegistry } from './utils/inflight-registry.js';
+import {
+  readEngineStats,
+  releaseEngineWatch,
+  retainEngineWatch,
+  type EngineStats,
+} from './utils/engine-stats.js';
 import { parseRawQueryString } from './utils/query-parser.js';
 import { PathMatcher } from '../routing/path-matcher.js';
 import {
@@ -3678,6 +3684,7 @@ export class MoroEngineServer {
       this.host = boundHost;
       this.isListening = true;
       scheduleStartupTrim(this._engine);
+      retainEngineWatch(this._engine, this.logger);
       this.logger.info(`Moro engine HTTP server listening on ${boundHost}:${this.port}`, 'Listen');
       if (cb) cb();
     } catch (error) {
@@ -3689,10 +3696,11 @@ export class MoroEngineServer {
     }
   }
 
-  /** Bounded drain window for in-flight responses during close() */
+  /** Bounded drain window for in-flight responses during close(), unless
+   *  the caller gives one (server.shutdown.timeout) */
   private static readonly CLOSE_DRAIN_MS = 2000;
 
-  close(callback?: (error?: Error) => void): void {
+  close(callback?: (error?: Error) => void, drainMs?: number): void {
     if (!this.isListening) {
       if (callback) callback();
       return;
@@ -3701,6 +3709,7 @@ export class MoroEngineServer {
     try {
       this.isListening = false;
       this.closed = true;
+      releaseEngineWatch();
 
       // Graceful shutdown: stop accepting first, give in-flight responses a
       // bounded window to finish, then tear down. Requests still open at
@@ -3738,7 +3747,9 @@ export class MoroEngineServer {
         finish();
         return;
       }
-      const deadline = Date.now() + MoroEngineServer.CLOSE_DRAIN_MS;
+      const deadline =
+        Date.now() +
+        (typeof drainMs === 'number' && drainMs >= 0 ? drainMs : MoroEngineServer.CLOSE_DRAIN_MS);
       const poll = setInterval(() => {
         if (this.inflight.size === 0 || Date.now() >= deadline) {
           clearInterval(poll);
@@ -3773,6 +3784,15 @@ export class MoroEngineServer {
     this._engine.updateSsl(this.serverId, ssl);
     // A later close() -> listen() cycle re-registers with the new material
     this._ssl = ssl;
+  }
+
+  /**
+   * The engine's run-time figures for this thread: connections, the buffer
+   * budget and what it has closed, the loop under load. Null for an engine
+   * that keeps no buffer budget (before 1.2.4).
+   */
+  getStats(): EngineStats | null {
+    return readEngineStats(this._engine);
   }
 
   getServer(): any {

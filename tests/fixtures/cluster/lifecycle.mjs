@@ -11,6 +11,9 @@
 //   FAIL_IN_THREADS=1           the entry throws in a worker thread only
 //   DOUBLE_LISTEN=1             listen() is called twice
 //   JOB=1                       a job that starts every second and runs 1.5 s
+//   CLUSTER=0                   one process, no clustering
+//   SHUTDOWN_DELAY, SHUTDOWN_TIMEOUT   server.shutdown.delay / .timeout (ms)
+//   SLOW_MS (default 500)       how long GET /slow takes
 //   MORO_TEST_DIST              a built framework other than ../../../dist
 //
 // SIGUSR2 to the primary calls app.close() there without exiting.
@@ -46,10 +49,20 @@ const app = await createApp({
     port,
     host: '127.0.0.1',
     ...(process.env.ENGINE ? { engine: process.env.ENGINE } : {}),
+    ...(process.env.SHUTDOWN_DELAY || process.env.SHUTDOWN_TIMEOUT
+      ? {
+          shutdown: {
+            ...(process.env.SHUTDOWN_DELAY ? { delay: Number(process.env.SHUTDOWN_DELAY) } : {}),
+            ...(process.env.SHUTDOWN_TIMEOUT
+              ? { timeout: Number(process.env.SHUTDOWN_TIMEOUT) }
+              : {}),
+          },
+        }
+      : {}),
   },
   performance: {
     clustering: {
-      enabled: true,
+      enabled: process.env.CLUSTER !== '0',
       workers: parseInt(process.env.WORKERS || '2', 10),
       ...(process.env.MODE ? { mode: process.env.MODE } : {}),
     },
@@ -62,7 +75,15 @@ app.get('/', (_req, res) => {
 });
 
 app.get('/slow', (_req, res) => {
-  setTimeout(() => res.json({ pid: process.pid, threadId, slow: true }), 500);
+  setTimeout(
+    () => res.json({ pid: process.pid, threadId, slow: true }),
+    parseInt(process.env.SLOW_MS || '500', 10)
+  );
+});
+
+// A readiness probe: 503 from the moment the app knows it is going
+app.get('/ready', (_req, res) => {
+  res.status(app.isShuttingDown ? 503 : 200).json({ shuttingDown: app.isShuttingDown });
 });
 
 app.get('/crash', (_req, res) => {
@@ -86,6 +107,7 @@ app.get('/post-fatal', (_req, res) => {
   );
 });
 
+app.onShutdown(signal => mark(`onShutdown-${signal}`));
 app.onClose(() => mark('onClose'));
 app.on('error', error => mark(`app-error ${error.message}`));
 

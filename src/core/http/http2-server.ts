@@ -101,6 +101,9 @@ export interface Http2ServerOptions {
   ecdhCurve?: string;
   sigalgs?: string;
   crl?: string | Buffer | Array<string | Buffer>;
+  /** Session-ticket keys (48 bytes), shared by the listeners that should
+   *  resume each other's TLS sessions */
+  ticketKeys?: Buffer;
   allowHTTP1?: boolean;
   maxSessionMemory?: number;
   maxBodySize?: number; // Maximum body size for JSON/form data
@@ -2012,6 +2015,7 @@ export class MoroHttp2Server {
     minVersion?: string;
     requestCert?: boolean;
     rejectUnauthorized?: boolean;
+    ticketKeys?: Buffer;
   }): void {
     const server = this.server as any;
     if (typeof server.setSecureContext !== 'function') {

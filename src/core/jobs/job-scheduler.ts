@@ -14,6 +14,9 @@ export type JobScheduleType = 'cron' | 'interval' | 'oneTime';
 export interface JobSchedule {
   type: JobScheduleType;
   cron?: string;
+  /** The IANA time zone a cron expression is read in (cronSchedule()'s second
+   *  argument). The job's own `timezone` option wins when both are given. */
+  timezone?: string | undefined;
   interval?: number;
   at?: Date;
 }
@@ -98,6 +101,10 @@ export class JobScheduler extends EventEmitter {
   private pendingQueue: Array<{ job: Job; executionId: string }> = [];
   private gracefulShutdownTimeout: number;
   private enableLeaderElection: boolean;
+  // Each cron job's parsed expression, in the job's time zone
+  private cronParsers = new Map<string, CronParser>();
+  // Started with no job registered: the election waits for the first one
+  private electionDeferred = false;
 
   constructor(logger: Logger, options: JobSchedulerOptions = {}) {
     super();
@@ -149,9 +156,19 @@ export class JobScheduler extends EventEmitter {
 
     this.started = true;
 
-    // Start leader election if enabled
+    // Start leader election if enabled. An election exists to decide which
+    // instance runs the jobs: with none registered there is nothing to decide,
+    // so no lock is taken (no lock file, no heartbeat) until the first job is.
     if (this.leaderElection) {
-      await this.leaderElection.start();
+      if (this.jobs.size > 0) {
+        await this.leaderElection.start();
+      } else {
+        this.electionDeferred = true;
+        this.logger.debug(
+          'No jobs registered: leader election starts with the first one',
+          this.loggerContext
+        );
+      }
     } else {
       // No leader election, start immediately
       this.scheduleAllJobs();
@@ -194,6 +211,8 @@ export class JobScheduler extends EventEmitter {
       createdAt: new Date(),
     };
 
+    if (schedule.type === 'cron') this.cronParsers.set(jobId, this.cronParserFor(job));
+
     // Calculate next run
     job.nextRun = this.calculateNextRun(job);
 
@@ -212,6 +231,19 @@ export class JobScheduler extends EventEmitter {
     });
 
     this.emit('job:registered', { jobId, name: job.name, schedule: job.schedule });
+
+    // The first job of a scheduler that started without any: the election it
+    // put off begins now, and its outcome schedules the job.
+    if (this.started && this.electionDeferred && this.leaderElection && !this.isShuttingDown) {
+      this.electionDeferred = false;
+      this.leaderElection.start().catch(error => {
+        this.logger.error(
+          `Failed to start leader election: ${error instanceof Error ? error.message : String(error)}`,
+          this.loggerContext
+        );
+      });
+      return jobId;
+    }
 
     // Schedule if already started and is leader
     if (this.started && this.isLeader() && job.enabled) {
@@ -235,6 +267,7 @@ export class JobScheduler extends EventEmitter {
 
     // Remove from jobs
     this.jobs.delete(jobId);
+    this.cronParsers.delete(jobId);
 
     // Unregister from state manager
     this.stateManager.unregisterJob(jobId);
@@ -333,8 +366,11 @@ export class JobScheduler extends EventEmitter {
     const { schedule } = job;
 
     if (schedule.type === 'cron') {
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      const parser = new CronParser(schedule.cron!, job.options.timezone);
+      let parser = this.cronParsers.get(job.id);
+      if (!parser) {
+        parser = this.cronParserFor(job);
+        this.cronParsers.set(job.id, parser);
+      }
       return parser.getNextRun().next;
     } else if (schedule.type === 'interval') {
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
@@ -344,6 +380,32 @@ export class JobScheduler extends EventEmitter {
     }
 
     return undefined;
+  }
+
+  /**
+   * A cron job's expression, read in the job's time zone: its `timezone`
+   * option, else the one given to cronSchedule(), else the clock of the
+   * process. A name that is not a time zone cannot be honoured; the job then
+   * runs on the process clock, as a job with such an option always has, and
+   * a warning says so.
+   */
+  private cronParserFor(job: Job): CronParser {
+    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+    const expression = job.schedule.cron!;
+    const timezone = job.options.timezone || job.schedule.timezone || undefined;
+    if (!timezone) return new CronParser(expression);
+    try {
+      return new CronParser(expression, timezone);
+    } catch (error) {
+      this.logger.warn(
+        `Job "${job.name}": timezone "${timezone}" is not a time zone this Node.js knows ` +
+          `(an IANA name such as "America/Denver" or "UTC" is expected). The job runs on the ` +
+          `clock of the process instead.`,
+        this.loggerContext,
+        { error: error instanceof Error ? error.message : String(error) }
+      );
+      return new CronParser(expression);
+    }
   }
 
   /**
@@ -398,7 +460,7 @@ export class JobScheduler extends EventEmitter {
     if (delay <= 0) {
       // Should have run already, execute immediately and calculate next
       this.logger.debug(`Job ${job.name} overdue, executing immediately`, this.loggerContext);
-      this.queueJobExecution(job);
+      this.queueScheduledRun(job);
       return;
     }
 
@@ -410,7 +472,7 @@ export class JobScheduler extends EventEmitter {
     job.timer = setTimeout(() => {
       const remaining = job.nextRun ? job.nextRun.getTime() - Date.now() : 0;
       if (remaining <= 0) {
-        this.queueJobExecution(job);
+        this.queueScheduledRun(job);
       } else {
         // Not yet time to run -- reschedule for the remaining duration
         this.scheduleJob(job);
@@ -447,6 +509,33 @@ export class JobScheduler extends EventEmitter {
     for (const job of this.jobs.values()) {
       this.unscheduleJob(job);
     }
+  }
+
+  /**
+   * A job's scheduled time has come. With leader election the lock is asked
+   * first (LeaderElection.confirmLeadership): an instance the lock no longer
+   * names does not run the job, and steps down, which unschedules its jobs
+   * until it leads again. Without leader election the run is queued at once.
+   */
+  private queueScheduledRun(job: Job): void {
+    const election = this.leaderElection;
+    if (!election) {
+      this.queueJobExecution(job);
+      return;
+    }
+    election.confirmLeadership().then(
+      leader => {
+        if (!leader || this.isShuttingDown) return;
+        // Unregistered or disabled while the lock was read
+        if (this.jobs.get(job.id) !== job || !job.enabled) return;
+        this.queueJobExecution(job);
+      },
+      error => {
+        this.logger.error(`Could not confirm leadership for job: ${job.name}`, this.loggerContext, {
+          error,
+        });
+      }
+    );
   }
 
   /**

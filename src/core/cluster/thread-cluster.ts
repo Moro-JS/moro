@@ -319,6 +319,10 @@ export type WorkerToPrimary = ClusterMessage &
 export type PrimaryToWorker = ClusterMessage &
   (
     | { type: 'shutdown' }
+    // The process was asked to stop (a signal) and will close after
+    // server.shutdown.delay: the workers serve on until 'shutdown' (threads)
+    // or SIGTERM (processes), and know meanwhile that they are going.
+    | { type: 'draining'; signal: string }
     | { type: 'ping' }
     // One app of the process was closed (or is listening again) while the
     // others keep the workers: close (open) that app's listener only.
@@ -426,6 +430,8 @@ export class ThreadClusterPrimary {
   private readonly now: () => number;
   private readonly setTimer: (fn: () => void, ms: number) => any;
   private readonly clearTimer: (t: any) => void;
+  // The signal the process was asked to stop by, once it has been
+  private announced: string | undefined = undefined;
   private readonly records = new Map<number, WorkerRecord>();
   private readonly backoff = new Map<number, RestartState>();
   private readyFired = false;
@@ -599,6 +605,18 @@ export class ThreadClusterPrimary {
         record.port = m.port;
         record.ports.add(m.port);
         this.opts.logger.info(`Worker thread ${threadId} ready on port ${m.port}`, 'Cluster');
+        // Started (or restarted) after the process was asked to stop
+        if (this.announced !== undefined) {
+          try {
+            worker.postMessage({
+              channel: CLUSTER_CHANNEL,
+              type: 'draining',
+              signal: this.announced,
+            });
+          } catch {
+            // exiting
+          }
+        }
         // The app was closed while this worker was still starting (or the
         // worker is beyond the app's count): it is told now.
         const limit = this.opts.listeners?.()[m.port];
@@ -718,6 +736,19 @@ export class ThreadClusterPrimary {
       () => this.healthTick(),
       this.opts.healthIntervalMs ?? HEALTH_INTERVAL_MS
     );
+  }
+
+  /** Tell every worker that the process was asked to stop (see 'draining'),
+   *  and any worker that becomes ready from now on. */
+  announce(signal: string): void {
+    this.announced = signal;
+    for (const r of this.records.values()) {
+      try {
+        r.worker.postMessage({ channel: CLUSTER_CHANNEL, type: 'draining', signal });
+      } catch {
+        // exiting
+      }
+    }
   }
 
   /**
@@ -879,6 +910,8 @@ export class ClusterWorkerHub {
       let inflight = 0;
       for (const app of this.apps.values()) inflight += app.inflight();
       this.post({ type: 'pong', threadId: this.link.id, inflight });
+    } else if (m.type === 'draining') {
+      for (const app of this.apps.values()) app.runDraining(m.signal);
     } else if (m.type === 'shutdown') {
       if (this.shuttingDown) return;
       this.shuttingDown = true;
@@ -922,6 +955,7 @@ export class ClusterWorkerApp {
   inflight: () => number = () => 0;
   private closeHandler: ((final: boolean) => Promise<void> | void) | null = null;
   private reopenHandler: (() => void) | null = null;
+  private drainingHandler: ((signal: string) => void) | null = null;
   private closing: Promise<void> | null = null;
 
   constructor(
@@ -942,6 +976,23 @@ export class ClusterWorkerApp {
    *  worker that did not serve it until now). */
   onReopen(fn: () => void): void {
     this.reopenHandler = fn;
+  }
+
+  /** The primary was asked to stop, by `signal`, and will close this worker
+   *  after its shutdown delay. */
+  onDraining(fn: (signal: string) => void): void {
+    this.drainingHandler = fn;
+  }
+
+  runDraining(signal: string): void {
+    try {
+      this.drainingHandler?.(signal);
+    } catch (err) {
+      this.logger.error(
+        `Worker ${this.hub.id} shutdown notice failed: ${err instanceof Error ? err.message : String(err)}`,
+        'Worker'
+      );
+    }
   }
 
   inflightProvider(fn: () => number): void {

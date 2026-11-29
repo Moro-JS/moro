@@ -96,6 +96,10 @@ export class JobHealthChecker {
     if (!stats.isStarted) {
       status = 'critical';
       message = 'Scheduler not started';
+    } else if (stats.totalJobs === 0) {
+      // Nothing to run, so nothing to lead: leader election starts with the
+      // first job
+      message = 'No jobs registered';
     } else if (!stats.isLeader) {
       status = 'warning';
       message = 'Not leader (standby mode)';
@@ -187,7 +191,11 @@ export function everyInterval(interval: string | number) {
 }
 
 /**
- * Create a cron-based job schedule
+ * Create a cron-based job schedule.
+ *
+ * @param timezone The IANA time zone whose wall clock the expression is read
+ *   on, e.g. `'America/Denver'`. Left out, the job's own `timezone` option
+ *   applies, and without that the clock of the process.
  */
 export function cronSchedule(expression: string, timezone?: string) {
   return {

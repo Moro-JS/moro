@@ -28,6 +28,12 @@ export interface SimpleJobOptions {
   name?: string;
   enabled?: boolean;
   priority?: number;
+  /**
+   * For a cron schedule: the IANA time zone whose wall clock the expression
+   * is read on, e.g. `'America/Denver'` or `'UTC'`. Left out, it is read on
+   * the clock of the process (its `TZ`). A wall time a clock change skips
+   * does not run that day; one that occurs twice runs twice.
+   */
   timezone?: string;
   maxConcurrent?: number;
   timeout?: number;

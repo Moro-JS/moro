@@ -27,18 +27,116 @@ const CRON_MACROS: Record<string, string> = {
   '@every-30m': '*/30 * * * *',
 };
 
+// The wall clock at one instant: what a clock on the wall of the schedule's
+// time zone shows, which is what the five fields of an expression name.
+interface WallClock {
+  minute: number;
+  hour: number;
+  dayOfMonth: number;
+  month: number; // 1-12
+  dayOfWeek: number; // 0 (Sunday) - 6
+}
+
+const MINUTE_MS = 60_000;
+// How far ahead a next run is looked for
+const SEARCH_LIMIT_MS = 4 * 366 * 24 * 60 * MINUTE_MS;
+
+const WEEKDAYS: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+
+// One formatter per zone for the life of the process: building one costs
+// far more than using it.
+const zoneFormats = new Map<string, Intl.DateTimeFormat>();
+
+function zoneFormat(timeZone: string): Intl.DateTimeFormat {
+  let format = zoneFormats.get(timeZone);
+  if (!format) {
+    // Throws a RangeError for a name that is not an IANA time zone
+    format = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      hourCycle: 'h23',
+      weekday: 'short',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+    });
+    zoneFormats.set(timeZone, format);
+  }
+  return format;
+}
+
+function wallClockIn(format: Intl.DateTimeFormat, time: number): WallClock {
+  let minute = 0;
+  let hour = 0;
+  let dayOfMonth = 1;
+  let month = 1;
+  let dayOfWeek = 0;
+  for (const part of format.formatToParts(time)) {
+    if (part.type === 'minute') minute = Number(part.value);
+    else if (part.type === 'hour') hour = Number(part.value) % 24;
+    else if (part.type === 'day') dayOfMonth = Number(part.value);
+    else if (part.type === 'month') month = Number(part.value);
+    else if (part.type === 'weekday') dayOfWeek = WEEKDAYS[part.value] ?? 0;
+  }
+  return { minute, hour, dayOfMonth, month, dayOfWeek };
+}
+
+function processWallClock(time: number): WallClock {
+  const date = new Date(time);
+  return {
+    minute: date.getMinutes(),
+    hour: date.getHours(),
+    dayOfMonth: date.getDate(),
+    month: date.getMonth() + 1,
+    dayOfWeek: date.getDay(),
+  };
+}
+
 export class CronParser {
   private schedule: CronSchedule;
-  private timezone: string;
+  private timezone: string | undefined;
   private originalExpression: string;
+  private wallClock: (time: number) => WallClock;
 
-  constructor(expression: string, timezone: string = 'UTC') {
+  /**
+   * @param expression Five fields (minute hour day-of-month month
+   *   day-of-week), or a macro such as `@daily`.
+   * @param timezone The IANA time zone whose wall clock the fields are read
+   *   on, e.g. `'America/Denver'` or `'UTC'`. Left out, they are read on the
+   *   clock of the process (its `TZ`). A name that is not a time zone throws.
+   *
+   * Clock changes are followed minute by minute, as they happen: a wall time
+   * a change skips (02:30 on the night clocks go forward) does not occur
+   * that day and the schedule does not run for it, and a wall time that
+   * occurs twice (01:30 on the night clocks go back) runs twice.
+   */
+  constructor(expression: string, timezone?: string) {
     this.originalExpression = expression;
-    this.timezone = timezone;
+    this.timezone = timezone || undefined;
+
+    if (this.timezone) {
+      let format: Intl.DateTimeFormat;
+      try {
+        format = zoneFormat(this.timezone);
+      } catch {
+        throw new Error(
+          `Invalid timezone "${this.timezone}" for cron expression "${expression}": ` +
+            `expected an IANA time zone name such as "America/Denver" or "UTC"`
+        );
+      }
+      this.wallClock = time => wallClockIn(format, time);
+    } else {
+      this.wallClock = processWallClock;
+    }
 
     // Handle macros
     const normalizedExpression = CRON_MACROS[expression.toLowerCase()] || expression;
     this.schedule = this.parse(normalizedExpression);
+  }
+
+  /** The time zone the schedule is read in; undefined for the process's own. */
+  public getTimezone(): string | undefined {
+    return this.timezone;
   }
 
   /**
@@ -212,50 +310,60 @@ export class CronParser {
   }
 
   /**
-   * Core algorithm to find next matching time
+   * The first whole minute after `from` whose wall-clock time, in the
+   * schedule's zone, every field names.
+   *
+   * The answer is the one a walk over every minute would give. The walk is
+   * shortened where the wall clock shows that nothing was passed over: from
+   * a day no field allows to the next midnight, from an hour that is not
+   * named to the next one. Each jump is taken only when the clock reads what
+   * it would with no clock change inside it; around a change the minutes are
+   * read one by one.
    */
   private calculateNextRun(from: Date): Date {
-    // Start from next minute (reset seconds and milliseconds)
-    let candidate = new Date(from);
-    candidate.setSeconds(0, 0);
-    candidate.setMinutes(candidate.getMinutes() + 1);
+    const { minutes, hours, daysOfMonth, months, daysOfWeek } = this.schedule;
+    const read = this.wallClock;
 
-    // Prevent infinite loop with max iterations
-    let iterations = 0;
-    const maxIterations = 4 * 365 * 24 * 60; // 4 years in minutes
+    let time = Math.floor(from.getTime() / MINUTE_MS) * MINUTE_MS + MINUTE_MS;
+    const limit = time + SEARCH_LIMIT_MS;
+    let clock = read(time);
 
-    while (iterations < maxIterations) {
-      if (this.matches(candidate)) {
-        return candidate;
+    while (time <= limit) {
+      const dayNamed =
+        months.includes(clock.month) &&
+        daysOfMonth.includes(clock.dayOfMonth) &&
+        daysOfWeek.includes(clock.dayOfWeek);
+
+      if (dayNamed && hours.includes(clock.hour)) {
+        if (minutes.includes(clock.minute)) return new Date(time);
+        time += MINUTE_MS;
+        clock = read(time);
+        continue;
       }
 
-      // Move to next minute
-      candidate = new Date(candidate.getTime() + 60000);
-      iterations++;
+      if (!dayNamed) {
+        const toMidnight = ((24 - clock.hour) * 60 - clock.minute) * MINUTE_MS;
+        const landed = read(time + toMidnight);
+        if (landed.hour === 0 && landed.minute === 0) {
+          time += toMidnight;
+          clock = landed;
+          continue;
+        }
+      }
+
+      const toNextHour = (60 - clock.minute) * MINUTE_MS;
+      const landed = read(time + toNextHour);
+      if (landed.minute === 0 && landed.hour === (clock.hour + 1) % 24) {
+        time += toNextHour;
+        clock = landed;
+      } else {
+        time += MINUTE_MS;
+        clock = read(time);
+      }
     }
 
     throw new Error(
       `Could not find next run time for cron expression "${this.originalExpression}" within 4 years`
-    );
-  }
-
-  /**
-   * Check if date matches cron schedule
-   */
-  private matches(date: Date): boolean {
-    const minute = date.getMinutes();
-    const hour = date.getHours();
-    const dayOfMonth = date.getDate();
-    const month = date.getMonth() + 1; // JS months are 0-indexed
-    const dayOfWeek = date.getDay();
-
-    // All fields must match
-    return (
-      this.schedule.minutes.includes(minute) &&
-      this.schedule.hours.includes(hour) &&
-      this.schedule.daysOfMonth.includes(dayOfMonth) &&
-      this.schedule.months.includes(month) &&
-      this.schedule.daysOfWeek.includes(dayOfWeek)
     );
   }
 

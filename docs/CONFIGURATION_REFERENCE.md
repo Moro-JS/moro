@@ -103,6 +103,7 @@ Configure the HTTP server settings.
 | `maxConnections`   | `number`           | `0`           | Max concurrent connections; `0` = unlimited (**was `1000`**, see below)         |
 | `timeout`          | `number`           | `0`           | **Deprecated.** The old name of `timeouts.request` (see below)                  |
 | `gracefulShutdown` | `boolean`          | `true`        | Drain and close on SIGINT/SIGTERM; `false` leaves the signals to your app       |
+| `shutdown`         | `object`           | see below     | `{ delay, timeout }` in ms: how long a shutdown serves on, and waits            |
 | `handleUncaught`   | `boolean`          | `false`       | Also drain and exit(1) on an uncaught exception or unhandled rejection          |
 | `backlog`          | `number`           | (unset)       | TCP listen backlog; unset ⇒ `512` on the native engine, Node's `511` otherwise  |
 | `ssl`              | `object`           | (none)        | Unified TLS config (both shapes)                                                |
@@ -120,6 +121,7 @@ await createApp({ server: { ssl: { key, cert, ca, passphrase } } });
 await createApp({ server: { ssl: { keyFile, certFile, caFile, passphrase } } });
 // also: minVersion / maxVersion 'TLSv1.2'|'TLSv1.3', requestCert, rejectUnauthorized,
 //   ciphers, honorCipherOrder, ecdhCurve, sigalgs, crl
+// ticketKeys: 48 bytes shared by the listeners that resume each other's sessions
 // watch: true | { debounceMs } - reload the certificate when the files change
 //   (file-path shape; same as calling app.reloadTLS() after a rotation)
 // library: 'boringssl' | 'openssl' | 'auto' - the native engine's TLS library
@@ -132,30 +134,64 @@ alias.
 **TLS policy.** The keys beyond the certificate material mean what they mean
 to Node's `tls.createSecureContext()` / `tls.createServer()`:
 
-| Key                  | Type                     | Node.js HTTPS and HTTP/2 servers | Native engine            |
-| -------------------- | ------------------------ | -------------------------------- | ------------------------ |
-| `ca`                 | PEM, or a list           | applied                          | applied (the whole list) |
-| `requestCert`        | `boolean`                | applied                          | applied                  |
-| `rejectUnauthorized` | `boolean`                | applied                          | applied                  |
-| `minVersion`         | `'TLSv1.2' \| 'TLSv1.3'` | applied                          | applied                  |
-| `maxVersion`         | `'TLSv1.2' \| 'TLSv1.3'` | applied                          | not applied (warning)    |
-| `ciphers`            | `string`                 | applied                          | applied                  |
-| `honorCipherOrder`   | `boolean`                | applied                          | not applied (warning)    |
-| `ecdhCurve`          | `string`                 | applied                          | applied                  |
-| `sigalgs`            | `string`                 | applied                          | not applied (warning)    |
-| `crl`                | PEM, or a list           | applied                          | not applied (warning)    |
+| Key                  | Type                     | Node.js HTTPS and HTTP/2 servers | Native engine                                |
+| -------------------- | ------------------------ | -------------------------------- | -------------------------------------------- |
+| `ca`                 | PEM, or a list           | applied                          | applied (the whole list)                     |
+| `requestCert`        | `boolean`                | applied                          | applied                                      |
+| `rejectUnauthorized` | `boolean`                | applied                          | applied                                      |
+| `minVersion`         | `'TLSv1.2' \| 'TLSv1.3'` | applied                          | applied                                      |
+| `maxVersion`         | `'TLSv1.2' \| 'TLSv1.3'` | applied                          | applied                                      |
+| `ciphers`            | `string`                 | applied                          | applied                                      |
+| `honorCipherOrder`   | `boolean`                | applied                          | always the server's order (`false`: warning) |
+| `ecdhCurve`          | `string`                 | applied                          | applied                                      |
+| `sigalgs`            | `string`                 | applied                          | not applied (warning)                        |
+| `crl`                | PEM, or a list           | applied                          | applied (the whole list)                     |
+| `ticketKeys`         | 48 bytes, or their text  | applied                          | applied                                      |
 
 Mutual TLS is `requestCert: true` with `rejectUnauthorized: true` and the
 issuing CA in `ca`: a client without a certificate, or with one that `ca` did
 not issue, is refused during the handshake on every server. In `ciphers`, names
 that start with `TLS_` choose the TLS 1.3 suites and the rest is the cipher
 list for TLS 1.2; on the native engine the two parts are handed over
-separately, with the same result. When a key in the "not applied" column is set
-and the app runs on the native engine, one start-up warning names it: the
-listener runs without it. Use `server.engine: 'node'` where that key is
-required. Any other key under `server.ssl` (`dhparam`, `secureOptions`, a
+separately, with the same result. The native engine has no option for
+`sigalgs`, and it always prefers its own cipher order, which is what
+`honorCipherOrder: true` asks for: when `sigalgs` or `honorCipherOrder: false`
+is set and the app runs on the native engine, one start-up warning names it
+and the listener runs without it. Use `server.engine: 'node'` where that key
+is required. Any other key under `server.ssl` (`dhparam`, `secureOptions`, a
 misspelling) is not read by any server and is named in a start-up warning too.
-`app.reloadTLS()` keeps the policy and the CA unless the update names them.
+`app.reloadTLS()` keeps the policy, the session-ticket keys and the CA unless
+the update names them.
+
+**Revoked client certificates** (`crl`). With mutual TLS, `crl` takes the
+revocation list of the CA that issues the client certificates, as PEM, or a
+list of them. A client whose certificate a list names is refused during the
+handshake, on every server. Once any list is given, a client certificate is
+accepted only when the list of every CA in its chain is among them, so give
+the lists of intermediate CAs too. A new list is put in force without a
+restart by `app.reloadTLS()` with the certificate material and the new `crl`.
+
+**Session tickets across workers and replicas** (`ticketKeys`). A client that
+reconnects can resume its TLS session instead of handshaking in full, when the
+listener it reaches can read the ticket the first one issued. Left to
+themselves every listener makes its own keys, so with clustering or several
+replicas a reconnecting client resumes only when it happens to reach the same
+worker. `ticketKeys` gives the listeners one set: 48 random bytes, as a
+`Buffer` or as their base64 or hex text. Every worker of a clustered app reads
+the same configuration and so gets the same keys.
+
+```javascript
+// TLS_TICKET_KEYS: the output of `openssl rand -base64 48`, from your secret store
+export default {
+  server: { ssl: { keyFile, certFile, ticketKeys: process.env.TLS_TICKET_KEYS } },
+};
+```
+
+The keys are a secret: whoever holds them can decrypt the session tickets
+they protect. Replace them on a schedule, by restarting with a new value or by
+`app.reloadTLS({ keyFile, certFile, ticketKeys })`; a session made under the
+old keys then handshakes in full once. A value that is not 48 bytes stops
+start-up with an error that names the key and not the value.
 
 **TLS library** (`server.ssl.library`, `@morojs/engine` 1.1.20+). The engine
 ships with BoringSSL bundled and uses it by default; `'openssl'` uses the
@@ -362,10 +398,45 @@ start-up warning together with the size in force.
 
 **Process signals.** With `gracefulShutdown` on (the default) the first
 SIGINT/SIGTERM closes the app through `app.close()` and a second one exits at
-once. Requests in flight get 2 seconds to finish; with
-`performance.clustering` the workers get 3 seconds to close before the
-primary ends them. Set `gracefulShutdown: false` when your own code handles
-the signals.
+once. Set `gracefulShutdown: false` when your own code handles the signals:
+no handler is installed then, in a single process and in a worker process
+your own code forks with `node:cluster`. (The workers of
+`performance.clustering` are closed by their primary's SIGTERM and keep
+their handlers.)
+
+**Shutdown** (`server.shutdown`). Two durations, in milliseconds, decide how
+a shutdown goes:
+
+| Key       | Default | What it is                                                                                                  |
+| --------- | ------- | ----------------------------------------------------------------------------------------------------------- |
+| `delay`   | `0`     | After SIGINT/SIGTERM, how long the app goes on accepting and serving before its listener closes             |
+| `timeout` | `2000`  | Once the listener has closed, how long requests in flight get to finish before their connections are closed |
+
+1. The signal arrives. `app.isShuttingDown` becomes `true` and the
+   `app.onShutdown()` hooks run. The app is still serving.
+2. For `delay` it serves on. A load balancer or a Kubernetes Service takes
+   an instance out of rotation some time after it is told to stop; requests
+   that arrive meanwhile are answered instead of refused. A readiness route
+   that answers 503 while `app.isShuttingDown` is true tells the balancer.
+3. `app.close()` runs: `onClose` hooks, then the listener closes and new
+   connections are refused. Requests in flight get `timeout` to finish.
+4. The process exits as soon as they have, without waiting out the rest of
+   `timeout`.
+
+```javascript
+// Kubernetes: serve for 5 s while the pod leaves the Service, then give
+// uploads and exports up to 25 s. terminationGracePeriodSeconds must exceed
+// delay + timeout.
+export default { server: { shutdown: { delay: 5000, timeout: 25000 } } };
+```
+
+`timeout` also bounds an `app.close()` your own code calls; `delay` and the
+`onShutdown` hooks belong to a signal only. With `performance.clustering`
+the same settings govern every worker: the primary tells the workers at once
+(their `app.isShuttingDown` turns true and their `onShutdown` hooks run),
+waits `delay`, then asks them to close and gives them `timeout` plus one
+second before it ends the ones still running. With the defaults that is the
+2 seconds for requests and 3 seconds for workers of earlier releases.
 `handleUncaught: true` additionally drains and exits with code 1 on an
 uncaught exception or unhandled promise rejection.
 
@@ -508,6 +579,16 @@ things.
   not closed. And on a thread over its part, a connection that has 16 KiB of
   responses waiting is not answered further until it takes them; the write
   high-water mark applies only while the thread has room.
+- **What a connection brings with it (Linux, `@morojs/engine` 1.2.6).** A
+  client can send as soon as the kernel has completed the handshake, before
+  the server has accepted the connection, and all of that is charged to the
+  process the moment it is accepted. On a thread that is crowded, or behind
+  on its reading, a connection that arrives with more than 16 KiB already
+  sent is closed as it is accepted, with a reset and no response, once what
+  such connections have brought and not had read yet reaches a quarter of
+  the thread's part for kernel buffers. A connection that brings 16 KiB or
+  less is never refused this way, so ordinary requests and health checks get
+  in through a flood. `memoryBudget: false` switches this off as well.
 
 `@morojs/engine` before 1.2.4 has no budget and is not handed the setting
 (it is given only to an engine that reports `capabilities.bufferBudget`);
@@ -518,6 +599,38 @@ the setting has no effect, and the per-connection limits are the only bound.
 // A 4 GB container that also runs an in-process cache: 1 GB for buffers
 export default { server: { limits: { memoryBudget: '1gb' } } };
 ```
+
+**Seeing what the budget does.** A connection closed for the budget reaches
+no handler, no middleware and no access log. Three things show it:
+
+- A warning, at most one a minute, while the engine is closing connections:
+  how many, of which kind, and what the thread holds against its part of the
+  budget. The totals are read every 15 seconds.
+- `app.getEngineStats()`, which returns the engine's figures for the calling
+  thread (`null` on the Node.js and HTTP/2 servers):
+
+  | Field                         | What it is                                                                                            |
+  | ----------------------------- | ----------------------------------------------------------------------------------------------------- |
+  | `connections.open`            | Connections open now, WebSockets and HTTP/2 connections included                                      |
+  | `connections.resting`         | Of those, between requests: holding no parser and no buffers                                          |
+  | `memoryBudget.held`           | Bytes held in buffers now: requests arriving, response data not yet taken                             |
+  | `memoryBudget.limit`          | This thread's part of the budget, in bytes (`Infinity` with `memoryBudget: false`)                    |
+  | `memoryBudget.shed`           | Total of connections closed while a request was arriving (503, close code 1013, GOAWAY)               |
+  | `memoryBudget.evicted`        | Total of connections closed, while the thread was short, for data that had stopped moving             |
+  | `memoryBudget.refused`        | Linux: total of connections closed as they were accepted, with a reset and no response                |
+  | `memoryBudget.socketLimit`    | Linux: this thread's part for what the kernel queues for its connections (`Infinity` elsewhere)       |
+  | `memoryBudget.receiveBuffer`  | Linux: the kernel receive buffer each connection is held to now; `0` while the system's own size fits |
+  | `memoryBudget.unreadAtAccept` | Linux: bytes that arrived before their connections were accepted on a crowded thread, not yet read    |
+  | `loop.cut`                    | Linux: total of loop turns that ran out of time with sockets still to serve; `0` on a loop keeping up |
+  | `loop.waiting`                | Linux: sockets waiting for a later turn now                                                           |
+  | `requestStates`               | `{ pooled, bytes }`: request states kept for the requests to come, and the bytes they hold            |
+
+- `middleware.prometheus()`, which adds the same figures to its output as
+  `moro_engine_*` series (see [Performance](./PERFORMANCE.md)).
+
+The figures are per thread: in a clustered app each worker reports its own,
+`memoryBudget.limit` is that worker's part of the budget, and the primary,
+which serves nothing, reports no connections.
 
 **HTTP/2** (`server.http2`): `true`, or `{ allowHTTP1, maxSessionMemory,
 settings: { maxConcurrentStreams, initialWindowSize, maxFrameSize,
@@ -1481,7 +1594,7 @@ Off by default. With `enabled: true`, every module route handler and every modul
 - Connections are spread over the workers by the operating system. Linux spreads them; macOS gives every connection to one worker thread, so clustering on macOS adds memory, not throughput.
 - The in-memory session store, WebSocket rooms and broadcasts, and rate-limit counters are per worker. Use the Redis session store ([Session Management](./MIDDLEWARE_GUIDE.md#session-management)) and size rate limits per worker.
 - A worker that dies is started again after 200 ms; the delay doubles with each further restart of that worker up to 5 seconds and returns to 200 ms once a worker has stayed up for a minute. A worker that exits with code 0 is not restarted.
-- On SIGINT/SIGTERM every worker runs its own `app.close()` (requests in flight get 2 seconds) and the primary waits up to 3 seconds for the workers before it ends them.
+- On SIGINT/SIGTERM every worker runs its own `app.close()` (requests in flight get `server.shutdown.timeout`, 2 seconds by default) and the primary waits one second longer than that for the workers before it ends them. `server.shutdown.delay` keeps every worker serving for a while first (see [`server.shutdown`](#server-section)).
 - `app.listen(0)` is refused: every worker would be given a different port.
 - Several clustered apps in one process share one set of workers. Each app is served by the number of workers it asks for, and the set is as large as the largest count: with `workers: 2` on one app and `workers: 8` on another, the process runs eight workers and the first app listens in two of them. See [Several apps in one process](./API.md#several-apps-in-one-process).
 
@@ -1922,7 +2035,7 @@ Some configurations are accepted but do not mean what was written, or use a name
 | Size settings that cannot be read as a size                  | `bodySizeLimit: '500k'`, `maxUploadSize: '2 megabytes'`, `limits.maxHeaderSize: '16kb '`                                                   | 10 MB                                                       |
 | Numeric settings given as null, an empty string or a boolean | `maxConnections: null`, `timeouts: { request: '' }`, `port: true`                                                                          | `0`, `0`, `1` (converted with `Number()`)                   |
 | `server.timeout` is deprecated                               | `server.timeout` is set and `server.timeouts.request` is not                                                                               | `server.timeout`, as the request timeout                    |
-| `server.ssl.<key>` is NOT applied by the native engine       | `maxVersion`, `honorCipherOrder`, `sigalgs` or `crl` is set and the app runs on the native engine                                          | The engine's listener runs without that key                 |
+| `server.ssl.<key>` is NOT applied by the native engine       | `sigalgs` or `honorCipherOrder: false` is set and the app runs on the native engine                                                        | The engine's listener runs without that key                 |
 | The rate limit counts requests per connecting address        | `security.rateLimit.global` is enabled, `server.trustProxy` is not set, a request carries `X-Forwarded-For` (logged once, on that request) | Every client behind the proxy shares one limit              |
 | The application's own registration is used                   | A section that installs a built-in is enabled and the app also registers that built-in with `app.use()`                                    | The app's registration; the configured one is not installed |
 

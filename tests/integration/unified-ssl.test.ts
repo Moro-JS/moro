@@ -8,6 +8,7 @@ import { describe, it, expect, afterEach, jest } from '@jest/globals';
 import { createApp } from '../../src/index.js';
 import { loadConfigWithOptions, resetConfig } from '../../src/core/config/index.js';
 import {
+  engineUnappliedSSLKeys,
   normalizeSSLConfig,
   sslForEngine,
   sslForNode,
@@ -286,8 +287,8 @@ describe('server.ssl policy on every server', () => {
     }
   });
 
-  it('applies maxVersion on the Node.js servers', async () => {
-    for (const backend of TLS_BACKENDS.filter(b => b.id !== 'engine')) {
+  it('accepts no TLS 1.3 when maxVersion is TLSv1.2', async () => {
+    for (const backend of TLS_BACKENDS) {
       const port = await boot(backend, { maxVersion: 'TLSv1.2' });
       const tls13 = await tlsProbe(port, { alpn: backend.alpn, minVersion: 'TLSv1.3' });
       const tls12 = await tlsProbe(port, { alpn: backend.alpn });
@@ -300,12 +301,234 @@ describe('server.ssl policy on every server', () => {
       await shutdown();
     }
   });
+
+  it('refuses a client certificate that the crl lists', async () => {
+    // Two leaves of one client CA; its revocation list names the second
+    const mtls = { ca: fixture('client-ca.pem'), requestCert: true, rejectUnauthorized: true };
+    const valid = { key: fixture('client.key'), cert: fixture('client.pem') };
+    const revoked = { key: fixture('client-revoked.key'), cert: fixture('client-revoked.pem') };
+
+    const seen: Record<string, unknown> = {};
+    for (const backend of TLS_BACKENDS) {
+      let port = await boot(backend, mtls);
+      const without = {
+        valid: (await tlsProbe(port, { alpn: backend.alpn, ...valid })).ok,
+        revoked: (await tlsProbe(port, { alpn: backend.alpn, ...revoked })).ok,
+      };
+      await shutdown();
+
+      // Given as a list, the form that reaches the engine as one bundle
+      port = await boot(backend, { ...mtls, crl: [fixture('client-ca.crl.pem')] });
+      const withList = {
+        valid: (await tlsProbe(port, { alpn: backend.alpn, ...valid })).ok,
+        revoked: (await tlsProbe(port, { alpn: backend.alpn, ...revoked })).ok,
+      };
+      await shutdown();
+      seen[backend.id] = { without, withList };
+    }
+
+    for (const backend of TLS_BACKENDS) {
+      expect({ backend: backend.id, ...(seen[backend.id] as object) }).toEqual({
+        backend: backend.id,
+        without: { valid: true, revoked: true },
+        withList: { valid: true, revoked: false },
+      });
+    }
+  });
+
+  it('puts a new crl in force when the certificate is reloaded with it', async () => {
+    const mtls = { ca: fixture('client-ca.pem'), requestCert: true, rejectUnauthorized: true };
+    const revoked = { key: fixture('client-revoked.key'), cert: fixture('client-revoked.pem') };
+
+    for (const backend of TLS_BACKENDS) {
+      const port = await boot(backend, mtls);
+      const before = (await tlsProbe(port, { alpn: backend.alpn, ...revoked })).ok;
+      await app.reloadTLS({ ...inlineSSL(), crl: fixture('client-ca.crl.pem') });
+      const after = (await tlsProbe(port, { alpn: backend.alpn, ...revoked })).ok;
+      // The client CA and the demand for a certificate carried over
+      const none = (await tlsProbe(port, { alpn: backend.alpn })).ok;
+      expect({ backend: backend.id, before, after, none }).toEqual({
+        backend: backend.id,
+        before: true,
+        after: false,
+        none: false,
+      });
+      await shutdown();
+    }
+  });
+});
+
+// server.ssl.ticketKeys: listeners given the same keys resume each other's
+// TLS sessions, which is what lets a client that reconnects to another
+// cluster worker or another replica skip the full handshake.
+describe('server.ssl.ticketKeys', () => {
+  const tls = require('tls');
+  const KEYS = Buffer.alloc(48, 7);
+  const apps: any[] = [];
+
+  afterEach(async () => {
+    resetConfig();
+    while (apps.length > 0) await closeApp(apps.pop());
+  });
+
+  async function boot(backend: (typeof TLS_BACKENDS)[number], ssl: Record<string, unknown>) {
+    resetConfig();
+    const port = testPort();
+    const app: any = await createApp({
+      logger: { level: 'fatal' },
+      autoDiscover: false,
+      server: { ...backend.server, ssl: { ...inlineSSL(), ...ssl } },
+    });
+    apps.push(app);
+    app.get('/', () => ({ ok: true }));
+    await new Promise<void>(resolve => app.listen(port, '127.0.0.1', () => resolve()));
+    expect(app.getServerKind().server).toBe(backend.id);
+    return port;
+  }
+
+  // One connection: what it was given to resume with, and whether the server
+  // resumed the session it was offered. A request is sent because a TLS 1.3
+  // server may hand out its ticket only with its first answer.
+  function connect(
+    port: number,
+    alpn: 'http/1.1' | 'h2',
+    version: string,
+    session?: Buffer
+  ): Promise<{ session?: Buffer; reused: boolean }> {
+    return new Promise((resolve, reject) => {
+      const socket = tls.connect({
+        host: '127.0.0.1',
+        port,
+        servername: 'localhost',
+        ca: fixture('ca.pem'),
+        ALPNProtocols: [alpn],
+        minVersion: version,
+        maxVersion: version,
+        ...(session ? { session } : {}),
+      });
+      let reused = false;
+      let ticket: Buffer | undefined;
+      let answered = false;
+      const done = () => {
+        if (!answered || (!session && !ticket)) return;
+        clearTimeout(timer);
+        socket.destroy();
+        resolve({ session: ticket, reused });
+      };
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error('no answer, or no session ticket, within 5 s'));
+      }, 5000);
+      socket.once('secureConnect', () => {
+        reused = socket.isSessionReused();
+        socket.write(
+          alpn === 'h2'
+            ? 'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'
+            : 'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n'
+        );
+      });
+      socket.on('session', (s: Buffer) => {
+        ticket = s;
+        done();
+      });
+      socket.once('data', () => {
+        answered = true;
+        done();
+      });
+      socket.once('error', (err: Error) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+  }
+
+  for (const version of ['TLSv1.3', 'TLSv1.2']) {
+    it(`a session made with one listener is resumed by another that has the same keys (${version})`, async () => {
+      const seen: Record<string, unknown> = {};
+      for (const backend of TLS_BACKENDS) {
+        const first = await boot(backend, { ticketKeys: KEYS });
+        // The same keys, in the text form an environment variable carries
+        const sameKeys = await boot(backend, { ticketKeys: KEYS.toString('base64') });
+        const ownKeys = await boot(backend, {});
+
+        const { session } = await connect(first, backend.alpn, version);
+        seen[backend.id] = {
+          sameListener: (await connect(first, backend.alpn, version, session)).reused,
+          sameKeys: (await connect(sameKeys, backend.alpn, version, session)).reused,
+          ownKeys: (await connect(ownKeys, backend.alpn, version, session)).reused,
+        };
+        while (apps.length > 0) await closeApp(apps.pop());
+      }
+
+      for (const backend of TLS_BACKENDS) {
+        expect({ backend: backend.id, ...(seen[backend.id] as object) }).toEqual({
+          backend: backend.id,
+          sameListener: true,
+          sameKeys: true,
+          ownKeys: false,
+        });
+      }
+    });
+  }
+
+  it('keeps resuming sessions after the certificate is reloaded', async () => {
+    for (const backend of TLS_BACKENDS) {
+      const port = await boot(backend, { ticketKeys: KEYS });
+      const { session } = await connect(port, backend.alpn, 'TLSv1.3');
+      await apps[0].reloadTLS(inlineSSL());
+      expect({
+        backend: backend.id,
+        reused: (await connect(port, backend.alpn, 'TLSv1.3', session)).reused,
+      }).toEqual({ backend: backend.id, reused: true });
+      while (apps.length > 0) await closeApp(apps.pop());
+    }
+  });
+
+  it('takes 48 bytes, or their base64 or hex text, and nothing else', () => {
+    for (const ticketKeys of [
+      KEYS,
+      new Uint8Array(KEYS),
+      KEYS.toString('base64'),
+      KEYS.toString('hex'),
+    ]) {
+      resetConfig();
+      const config = loadConfigWithOptions({
+        server: { ssl: { ...fileSSL(), ticketKeys } },
+      } as any);
+      expect(Buffer.isBuffer(config.server.ssl.ticketKeys)).toBe(true);
+      expect(config.server.ssl.ticketKeys.equals(KEYS)).toBe(true);
+
+      const normalized = normalizeSSLConfig(config.server.ssl, undefined, globalLogger);
+      expect(sslForNode(normalized).ticketKeys.equals(KEYS)).toBe(true);
+      expect((sslForEngine(normalized).ticketKeys as Buffer).equals(KEYS)).toBe(true);
+    }
+
+    const secret = 'c2VjcmV0LXRoYXQtaXMtbm90LWZvcnR5LWVpZ2h0LWJ5dGVz';
+    for (const ticketKeys of [Buffer.alloc(32, 1), secret, 'not keys', 48, {}]) {
+      resetConfig();
+      let message = '';
+      try {
+        loadConfigWithOptions({ server: { ssl: { ...fileSSL(), ticketKeys } } } as any);
+      } catch (error) {
+        message = String((error as Error).message);
+      }
+      expect(message).toMatch(/server\.ssl\.ticketKeys must be exactly 48 bytes/);
+      // The keys are a secret: a rejected value is not echoed
+      expect(message).not.toContain(secret);
+    }
+
+    // An ssl config handed over directly is held to the same rule
+    expect(() => normalizeSSLConfig(null, { ...inlineSSL(), ticketKeys: 'short' } as any)).toThrow(
+      /options\.https\.ticketKeys must be exactly 48 bytes/
+    );
+  });
 });
 
 // Every server.ssl key reaches the TLS layer of the Node.js servers. The
-// native engine has no option for some of them; those, and any key the
-// framework does not read at all, are named in a start-up warning, so a
-// policy that is configured but absent is never silent.
+// native engine has no option for `sigalgs` and always uses the server's
+// cipher order; what it does not apply, and any key the framework does not
+// read at all, is named in a start-up warning, so a policy that is configured
+// but absent is never silent.
 describe('server.ssl options and what applies them', () => {
   const POLICY = {
     maxVersion: 'TLSv1.3',
@@ -348,11 +571,55 @@ describe('server.ssl options and what applies them', () => {
 
     const normalized = normalizeSSLConfig(config.server.ssl, undefined, globalLogger);
     expect(sslForNode(normalized)).toMatchObject({ minVersion: 'TLSv1.2', ...POLICY });
-    // The engine takes the cipher list and the curves
-    expect(sslForEngine(normalized)).toMatchObject({
+    // The engine takes the version bound, the cipher list, the curves and
+    // the revocation list
+    const forEngine = sslForEngine(normalized);
+    expect(forEngine).toMatchObject({
+      maxVersion: POLICY.maxVersion,
       ciphers: POLICY.ciphers,
       ecdhCurve: POLICY.ecdhCurve,
+      crl: POLICY.crl,
     });
+    expect(forEngine).not.toHaveProperty('sigalgs');
+    expect(forEngine).not.toHaveProperty('honorCipherOrder');
+  });
+
+  it('hands the engine several revocation lists as one PEM bundle', () => {
+    const lists = ['-----BEGIN X509 CRL-----\nA\n-----END X509 CRL-----', Buffer.from('LIST-B')];
+    const normalized = normalizeSSLConfig({ ...inlineSSL(), crl: lists } as any);
+    const crl = sslForEngine(normalized).crl as Buffer;
+
+    expect(Buffer.isBuffer(crl)).toBe(true);
+    expect(crl.toString()).toBe(`${lists[0]}\nLIST-B\n`);
+    // Node takes the list as it is
+    expect(sslForNode(normalized).crl).toBe(lists);
+  });
+
+  it('knows what an engine build does not apply', () => {
+    const everything = normalizeSSLConfig({ ...inlineSSL(), ...POLICY } as any);
+    const current = { tlsPolicy: true, tlsCrl: true };
+
+    expect(engineUnappliedSSLKeys(everything, current)).toEqual(['sigalgs']);
+    // The server's cipher order is the engine's own: only `false` is unmet
+    expect(
+      engineUnappliedSSLKeys(
+        { ...everything, sigalgs: undefined, honorCipherOrder: false },
+        current
+      )
+    ).toEqual(['honorCipherOrder']);
+    // An engine before 1.2.0 reads neither maxVersion nor crl
+    expect(engineUnappliedSSLKeys(everything, { tlsPolicy: true, tlsCrl: false })).toEqual([
+      'maxVersion',
+      'crl',
+      'sigalgs',
+    ]);
+    expect(engineUnappliedSSLKeys(everything, {})).toEqual([
+      'maxVersion',
+      'crl',
+      'sigalgs',
+      'ciphers',
+      'ecdhCurve',
+    ]);
   });
 
   it('rejects a maxVersion below minVersion', () => {
@@ -429,7 +696,7 @@ describe('server.ssl options and what applies them', () => {
   });
 
   (engineLoadable ? it : it.skip)(
-    'names the keys the native engine has no option for, and no others',
+    'names the keys the native engine does not apply, and no others',
     async () => {
       const warnings = captureWarnings();
 
@@ -446,6 +713,9 @@ describe('server.ssl options and what applies them', () => {
             sigalgs: 'ecdsa_secp256r1_sha256',
             ciphers: 'ECDHE-ECDSA-AES256-GCM-SHA384',
             ecdhCurve: 'P-384',
+            ca: fixture('client-ca.pem'),
+            crl: fixture('client-ca.crl.pem'),
+            ticketKeys: Buffer.alloc(48, 1),
           },
         },
       });
@@ -454,9 +724,10 @@ describe('server.ssl options and what applies them', () => {
 
       const hit = warnings().filter(m => m.includes('NOT applied by the native engine'));
       expect(hit).toHaveLength(1);
-      expect(hit[0]).toContain('server.ssl.maxVersion');
-      expect(hit[0]).toContain('server.ssl.honorCipherOrder');
       expect(hit[0]).toContain('server.ssl.sigalgs');
+      for (const applied of ['maxVersion', 'honorCipherOrder', 'crl', 'ticketKeys']) {
+        expect(hit[0]).not.toContain(applied);
+      }
       if (engineTlsPolicy) {
         expect(hit[0]).not.toContain('ciphers');
         expect(hit[0]).not.toContain('ecdhCurve');

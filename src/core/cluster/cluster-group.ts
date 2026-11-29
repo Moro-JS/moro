@@ -53,8 +53,14 @@ export interface ClusterMember {
   bindFailed(error: Error): void;
   /** A worker process sent something that is not the cluster's. */
   workerMessage(message: unknown): void;
-  /** app.close(), for a signal. */
+  /** app.close(), when another app of the process is what closes this one. */
   close(): Promise<void>;
+  /** The process was asked to stop by `signal`: the app's shutdown
+   *  (server.shutdown.delay, then close()). */
+  shutdown(signal: string): Promise<void>;
+  /** How long the workers get to close once asked, before they are ended:
+   *  server.shutdown.timeout and a margin. */
+  readonly shutdownDeadlineMs: number;
 }
 
 interface MemberState {
@@ -68,6 +74,7 @@ interface ProcessWorkers {
   closePort(port: number, deadlineMs?: number): Promise<void>;
   openPort(port: number, count: number): void;
   stop(deadlineMs?: number): Promise<void>;
+  announce(signal: string): void;
   readonly listening: boolean;
 }
 
@@ -88,7 +95,7 @@ function installSignalHandlers(): void {
   if (signalsInstalled) return;
   signalsInstalled = true;
   let shuttingDown = false;
-  const gracefulShutdown = () => {
+  const gracefulShutdown = (signal: string) => {
     if (shuttingDown) {
       process.exit(0);
       return;
@@ -97,12 +104,15 @@ function installSignalHandlers(): void {
     const members = current ? current.memberList() : [];
     members[0]?.logger.info('Gracefully shutting down cluster...', 'Cluster');
     holdEventLoopUntilExit();
-    Promise.all(members.map(member => member.close()))
+    // The workers hear of it now, and serve on through each app's shutdown
+    // delay until that app closes them
+    current?.announce(signal);
+    Promise.all(members.map(member => member.shutdown(signal)))
       .then(() => process.exit(0))
       .catch(() => process.exit(1));
   };
-  process.on('SIGINT', gracefulShutdown);
-  process.on('SIGTERM', gracefulShutdown);
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 }
 
 /** Start `member` on the process's workers, starting them when it is the
@@ -142,6 +152,12 @@ class ClusterGroup {
 
   memberList(): ClusterMember[] {
     return [...this.members.keys()];
+  }
+
+  /** The process was asked to stop: every worker is told. */
+  announce(signal: string): void {
+    this.threads?.announce(signal);
+    this.processes?.announce(signal);
   }
 
   private get workerCount(): number {
@@ -217,7 +233,7 @@ class ClusterGroup {
       // Cluster worker threads: each drains its server via its own close().
       if (threads) {
         try {
-          await threads.shutdown();
+          await threads.shutdown(member.shutdownDeadlineMs);
         } catch (err) {
           member.logger.error(`Error shutting down cluster worker threads: ${String(err)}`);
         }
@@ -225,7 +241,7 @@ class ClusterGroup {
       // Cluster worker processes, the same way and within the same deadline.
       if (processes) {
         try {
-          await processes.stop();
+          await processes.stop(member.shutdownDeadlineMs);
         } catch (err) {
           member.logger.error(`Error shutting down cluster worker processes: ${String(err)}`);
         }
@@ -237,7 +253,7 @@ class ClusterGroup {
     for (const other of this.members.keys()) if (other.port === member.port) return;
     this.limits[member.port] = 0;
     try {
-      await (this.threads ?? this.processes)?.closePort(member.port);
+      await (this.threads ?? this.processes)?.closePort(member.port, member.shutdownDeadlineMs);
     } catch (err) {
       member.logger.error(
         `Error closing port ${member.port} in the cluster workers: ${String(err)}`
@@ -389,8 +405,13 @@ class ClusterGroup {
     let nextSlot = size;
     let stopping = false;
     let listening = false;
+    // The signal the process was asked to stop by, once it has been
+    let announced: string | undefined = undefined;
 
-    const send = (worker: any, message: { type: 'close' | 'open'; port: number }) => {
+    const send = (
+      worker: any,
+      message: { type: 'close' | 'open'; port: number } | { type: 'draining'; signal: string }
+    ) => {
       try {
         worker.send({ channel: CLUSTER_CHANNEL, ...message } satisfies PrimaryToWorker);
       } catch {
@@ -414,6 +435,8 @@ class ClusterGroup {
       const known = slots.get(pid);
       if (m.type === 'ready') {
         known?.ports.add(m.port);
+        // Started (or restarted) after the process was asked to stop
+        if (announced !== undefined) send(worker, { type: 'draining', signal: announced });
         // Closed while this worker was starting, or a worker beyond the
         // app's count: it is told now.
         const limit = this.limits[m.port];
@@ -586,6 +609,10 @@ class ClusterGroup {
         }
       },
       stop,
+      announce: signal => {
+        announced = signal;
+        for (const worker of workers.values()) send(worker, { type: 'draining', signal });
+      },
       get listening() {
         return listening;
       },

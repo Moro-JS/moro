@@ -28,6 +28,17 @@ app.engine;
 - `app.engine.engineBinary` is set only when the `MORO_ENGINE_BINARY` environment variable made the engine load the native binary at that path in place of the installed one (instrumented builds, A/B runs). The `HTTP engine: ...` lines logged at start-up then name the path, so a process running on another binary says so every time it starts.
 - The old `'auto'` and `'native'` values map to `'moro'`.
 
+`app.getEngineStats()` returns what the engine reports about itself at that moment: the connections it holds, what its buffers hold against the memory budget, and the totals of the connections it closed to stay within that budget. It is `null` when the Node.js server or the HTTP/2 server is serving. The fields are listed under [`server.limits.memoryBudget`](./CONFIGURATION_REFERENCE.md#server-section).
+
+```typescript
+const stats = app.getEngineStats();
+if (stats) {
+  stats.connections; // { open: 212, resting: 180 }
+  stats.memoryBudget.held; // bytes in buffers now
+  stats.memoryBudget.shed; // connections closed with a 503 for the budget, in total
+}
+```
+
 ## What the engine serves
 
 | Feature    | On the engine                  | Notes                                                                                                                                                |
@@ -55,7 +66,7 @@ app.engine.tls;
 
 From `@morojs/engine` 1.1.20 the engine terminates TLS with a BoringSSL it bundles, and can use the OpenSSL of the running Node.js instead (`server.ssl.library`, or the `MORO_ENGINE_TLS` environment variable). It chooses OpenSSL by itself when Node's OpenSSL is specially configured (FIPS mode, `--openssl-config`, `OPENSSL_CONF`) or when the certificate or cipher configuration is one BoringSSL has no support for. Keep `@morojs/engine` updated: its TLS fixes arrive through engine releases.
 
-The engine applies these `server.ssl` keys: the certificate material (`key` / `cert` / `ca` or their file forms, `passphrase`; every certificate of a `ca` list is trusted), `minVersion`, `requestCert`, `rejectUnauthorized`, `ciphers` and `ecdhCurve`. `ciphers` is read as Node.js reads it: names that start with `TLS_` choose the TLS 1.3 suites, the rest is the TLS 1.2 cipher list. The engine has no option for `maxVersion`, `honorCipherOrder`, `sigalgs` or `crl`: when one of them is set, a start-up warning names it and the listener runs without it. Use `engine: 'node'` where one of those four is required; the Node.js HTTPS and HTTP/2 servers apply every `server.ssl` key.
+The engine applies these `server.ssl` keys: the certificate material (`key` / `cert` / `ca` or their file forms, `passphrase`; every certificate of a `ca` list is trusted), `minVersion`, `maxVersion`, `requestCert`, `rejectUnauthorized`, `ciphers`, `ecdhCurve`, `crl` (revocation lists for client certificates) and `ticketKeys` (session-ticket keys shared between workers and replicas). `ciphers` is read as Node.js reads it: names that start with `TLS_` choose the TLS 1.3 suites, the rest is the TLS 1.2 cipher list. The engine always prefers its own cipher order, which is what `honorCipherOrder: true` asks for, and it has no option for `sigalgs`: when `sigalgs` or `honorCipherOrder: false` is set, a start-up warning names it and the listener runs without it. Use `engine: 'node'` where one of those two is required; the Node.js HTTPS and HTTP/2 servers apply every `server.ssl` key.
 
 An app behind a proxy that terminates TLS (nginx, a load balancer) is not affected by any of this.
 

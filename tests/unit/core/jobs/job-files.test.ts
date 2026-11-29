@@ -9,6 +9,8 @@ import os from 'os';
 import path from 'path';
 import { LeaderElection } from '../../../../src/core/jobs/leader-election.js';
 import { JobStateManager } from '../../../../src/core/jobs/job-state-manager.js';
+import { JobScheduler } from '../../../../src/core/jobs/job-scheduler.js';
+import { JobHealthChecker } from '../../../../src/core/jobs/utils.js';
 import {
   appScopeId,
   defaultJobStatePath,
@@ -24,6 +26,14 @@ const posix = process.platform !== 'win32';
 const posixIt = posix ? it : it.skip;
 
 const LOCK_TIMEOUT = 30000;
+
+const waitFor = async (condition: () => boolean, timeoutMs = 3000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('condition not met in time');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+};
 
 const modeOf = (file: string) => fs.statSync(file).mode & 0o777;
 const ageFile = (file: string, ms: number) => {
@@ -202,6 +212,238 @@ describe('job scheduler files', () => {
       expect(election.isCurrentLeader()).toBe(true);
       expect(JSON.parse(fs.readFileSync(lockPath, 'utf-8')).instanceId).toBe('a');
       expect(warnings().some(message => message.includes('future-dated and stale'))).toBe(true);
+    });
+
+    // An expired lock is what a leader that died leaves, and every instance
+    // that starts afterwards finds it. One of them takes it over.
+    it('makes one leader of the instances that find the same expired lock', async () => {
+      for (let round = 0; round < 15; round++) {
+        const warnings = captureWarnings();
+        fs.writeFileSync(lockPath, foreignLock(new Date(Date.now() - 2 * LOCK_TIMEOUT)));
+
+        const started = await Promise.all(
+          Array.from({ length: 8 }, (_, i) => elect(`instance-${round}-${i}`))
+        );
+
+        const leaders = started.filter(election => election.isCurrentLeader());
+        expect(leaders).toHaveLength(1);
+        expect(JSON.parse(fs.readFileSync(lockPath, 'utf-8')).instanceId).toBe(
+          leaders[0].getInstanceId()
+        );
+        // Said by the instance that took over, and by no other
+        expect(warnings().filter(message => message.includes('taking over'))).toHaveLength(1);
+        // No claim and no temporary file is left behind
+        expect(fs.readdirSync(dir)).toEqual(['leader.lock']);
+
+        for (const election of elections.splice(0)) await election.shutdown();
+        jest.restoreAllMocks();
+      }
+    });
+
+    it('leaves an expired lock to the instance that is taking it over', async () => {
+      const expired = foreignLock(new Date(Date.now() - 2 * LOCK_TIMEOUT));
+      fs.writeFileSync(lockPath, expired);
+      const digest = crypto.createHash('sha256').update(expired).digest('hex').slice(0, 16);
+      const claim = `${lockPath}.${digest}.claim`;
+      fs.writeFileSync(claim, '');
+
+      const election = await elect('a');
+
+      expect(election.isCurrentLeader()).toBe(false);
+      expect(fs.readFileSync(lockPath, 'utf-8')).toBe(expired);
+      expect(fs.existsSync(claim)).toBe(true);
+    });
+
+    it('takes over on the round after it finds a claim whose owner is gone', async () => {
+      const expired = foreignLock(new Date(Date.now() - 2 * LOCK_TIMEOUT));
+      fs.writeFileSync(lockPath, expired);
+      const digest = crypto.createHash('sha256').update(expired).digest('hex').slice(0, 16);
+      const claim = `${lockPath}.${digest}.claim`;
+      fs.writeFileSync(claim, '');
+      ageFile(claim, LOCK_TIMEOUT + 5000);
+
+      // This round removes the abandoned claim and goes no further
+      const election = await elect('a');
+      expect(election.isCurrentLeader()).toBe(false);
+      expect(fs.existsSync(claim)).toBe(false);
+      expect(fs.readFileSync(lockPath, 'utf-8')).toBe(expired);
+
+      // The next one claims afresh
+      await (election as any).tryAcquireLeadership();
+      expect(election.isCurrentLeader()).toBe(true);
+      expect(JSON.parse(fs.readFileSync(lockPath, 'utf-8')).instanceId).toBe('a');
+      expect(fs.readdirSync(dir)).toEqual(['leader.lock']);
+    });
+
+    it('removes its lock when it shuts down as leader', async () => {
+      const election = await elect('a');
+      expect(fs.existsSync(lockPath)).toBe(true);
+
+      await election.shutdown();
+      elections.length = 0;
+
+      expect(fs.readdirSync(dir)).toEqual([]);
+    });
+
+    describe('confirmLeadership()', () => {
+      it('is true while the lock names this instance', async () => {
+        const election = await elect('a');
+        expect(await election.confirmLeadership()).toBe(true);
+        expect(election.isCurrentLeader()).toBe(true);
+      });
+
+      it('is false for an instance that is not the leader', async () => {
+        fs.writeFileSync(lockPath, foreignLock(new Date()));
+        const election = await elect('a');
+        expect(await election.confirmLeadership()).toBe(false);
+      });
+
+      it.each([
+        [
+          'names another instance',
+          (file: string) => fs.writeFileSync(file, foreignLock(new Date())),
+        ],
+        ['is gone', (file: string) => fs.unlinkSync(file)],
+        ['is not a lock', (file: string) => fs.writeFileSync(file, '')],
+      ])('steps down at once when the lock %s', async (_label, change) => {
+        const election = await elect('a');
+        const steppedDown = jest.fn();
+        election.on('leader:stepdown', steppedDown);
+        change(lockPath);
+        const after = fs.existsSync(lockPath) ? fs.readFileSync(lockPath, 'utf-8') : null;
+
+        expect(await election.confirmLeadership()).toBe(false);
+
+        expect(election.isCurrentLeader()).toBe(false);
+        expect(steppedDown).toHaveBeenCalledTimes(1);
+        // The other instance's lock is left as it was
+        expect(fs.existsSync(lockPath) ? fs.readFileSync(lockPath, 'utf-8') : null).toBe(after);
+      });
+
+      it('does not read the lock of a forced leader', async () => {
+        fs.writeFileSync(lockPath, foreignLock(new Date()));
+        const election = new LeaderElection(logger, {
+          strategy: 'file',
+          lockPath,
+          forceLeader: true,
+          instanceId: 'forced',
+        });
+        elections.push(election);
+
+        expect(await election.confirmLeadership()).toBe(true);
+        expect(election.isCurrentLeader()).toBe(true);
+      });
+    });
+
+    // An election decides which instance runs the jobs. An app with none
+    // takes no lock: no file, no heartbeat, nothing in the log.
+    describe('a scheduler with no jobs', () => {
+      const newScheduler = () =>
+        new JobScheduler(logger, {
+          leaderElection: {
+            strategy: 'file',
+            lockPath,
+            lockTimeout: LOCK_TIMEOUT,
+            heartbeatInterval: 600000,
+            instanceId: 'a',
+          },
+          stateManager: { persistPath: path.join(dir, 'state.json') },
+          executor: { enableMemoryMonitoring: false },
+        });
+
+      it('starts without a lock, and reports itself started and healthy', async () => {
+        const warnings = captureWarnings();
+        // A lock a dead leader left: nobody has a reason to take it over
+        const expired = foreignLock(new Date(Date.now() - 2 * LOCK_TIMEOUT));
+        fs.writeFileSync(lockPath, expired);
+        const scheduler = newScheduler();
+        try {
+          await scheduler.start();
+          await new Promise(resolve => setTimeout(resolve, 50));
+
+          expect(fs.readFileSync(lockPath, 'utf-8')).toBe(expired);
+          expect(fs.readdirSync(dir)).toEqual(['leader.lock']);
+          expect(warnings()).toEqual([]);
+          expect(scheduler.getStats()).toMatchObject({ isStarted: true, totalJobs: 0 });
+          expect(new JobHealthChecker(scheduler, logger).getSchedulerHealth()).toMatchObject({
+            status: 'healthy',
+            message: 'No jobs registered',
+          });
+        } finally {
+          await scheduler.shutdown();
+        }
+        // Not its lock: left alone on the way out too
+        expect(fs.readFileSync(lockPath, 'utf-8')).toBe(expired);
+      });
+
+      it('holds its election when the first job is registered, and runs the job', async () => {
+        const scheduler = newScheduler();
+        const ran = jest.fn(async () => {});
+        try {
+          await scheduler.start();
+          expect(fs.existsSync(lockPath)).toBe(false);
+
+          scheduler.registerJob('first', { type: 'interval', interval: 30 }, ran);
+          scheduler.registerJob('second', { type: 'interval', interval: 30 }, ran);
+
+          await waitFor(() => ran.mock.calls.length >= 2);
+          expect(JSON.parse(fs.readFileSync(lockPath, 'utf-8')).instanceId).toBe('a');
+          expect(scheduler.getStats()).toMatchObject({ isStarted: true, isLeader: true });
+        } finally {
+          await scheduler.shutdown();
+        }
+        expect(fs.existsSync(lockPath)).toBe(false);
+      });
+
+      it('holds it at start when a job is already registered', async () => {
+        const scheduler = newScheduler();
+        try {
+          scheduler.registerJob('first', { type: 'interval', interval: 60000 }, jest.fn());
+          await scheduler.start();
+
+          expect(JSON.parse(fs.readFileSync(lockPath, 'utf-8')).instanceId).toBe('a');
+          expect(scheduler.getStats().isLeader).toBe(true);
+        } finally {
+          await scheduler.shutdown();
+        }
+      });
+    });
+
+    // The heartbeat finds a lost lock within its interval. A job that is due
+    // before then asks the lock itself, and does not run beside the instance
+    // the lock names.
+    it('does not run a scheduled job once the lock names another instance', async () => {
+      const scheduler = new JobScheduler(logger, {
+        leaderElection: {
+          strategy: 'file',
+          lockPath,
+          lockTimeout: LOCK_TIMEOUT,
+          heartbeatInterval: 600000,
+          instanceId: 'a',
+        },
+        stateManager: { persistPath: path.join(dir, 'state.json') },
+        executor: { enableMemoryMonitoring: false },
+      });
+      const ran = jest.fn(async () => {});
+      try {
+        scheduler.registerJob('digest', { type: 'interval', interval: 40 }, ran);
+        await scheduler.start();
+
+        await waitFor(() => ran.mock.calls.length >= 2);
+        expect(scheduler.getStats().isLeader).toBe(true);
+
+        // Another instance takes the lock (as after a stall longer than the
+        // lock timeout); this one has not sent a heartbeat since
+        fs.writeFileSync(lockPath, foreignLock(new Date()));
+        await waitFor(() => scheduler.getStats().isLeader === false);
+        const runsAtStepDown = ran.mock.calls.length;
+
+        await new Promise(resolve => setTimeout(resolve, 250));
+        expect(ran.mock.calls.length).toBe(runsAtStepDown);
+        expect(JSON.parse(fs.readFileSync(lockPath, 'utf-8')).instanceId).toBe('someone-else');
+      } finally {
+        await scheduler.shutdown();
+      }
     });
   });
 

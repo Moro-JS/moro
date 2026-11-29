@@ -321,6 +321,206 @@ describeCluster('cluster lifecycle', () => {
     lifecycle = null;
   });
 
+  // server.shutdown: on a signal the app serves on for `delay` (a load
+  // balancer needs that long to stop sending), then closes its listener and
+  // gives the requests in flight `timeout` to finish. One scenario, on one
+  // process and on both kinds of cluster worker: a request that takes 2.5 s
+  // (longer than the 2 s a shutdown allows by default) is in flight when
+  // SIGTERM arrives.
+  const SHUTDOWN_KINDS: Array<[string, Record<string, string>, string, number, boolean]> = [
+    // A signal handler runs on POSIX only: on Windows kill() ends the process
+    ['one process', { CLUSTER: '0' }, 'primary', 1, posix],
+    ['worker threads', {}, 'worker-thread', 3, threadsExpected],
+    ['worker processes', { ENGINE: 'node' }, 'worker-process', 3, posix],
+  ];
+  for (const [kind, env, servingRole, isolates, runs] of SHUTDOWN_KINDS) {
+    (runs ? it : it.skip)(
+      `server.shutdown: serves through the delay, then lets the request in flight finish (${kind})`,
+      async () => {
+        const app = await startLifecycle({
+          ...env,
+          SHUTDOWN_DELAY: '1000',
+          SHUTDOWN_TIMEOUT: '6000',
+          SLOW_MS: '2500',
+        });
+        await waitFor(serving(app.port), { timeout: 10000, description: 'first response' });
+        await waitFor(() => count(app.marks(), `load ${servingRole}`) >= (isolates > 1 ? 2 : 1), {
+          description: 'every isolate loaded',
+        });
+        expect((await get(app.port, '/ready')).body).toEqual({ shuttingDown: false });
+
+        const slow = get(app.port, '/slow');
+        await new Promise(r => setTimeout(r, 100));
+        const signalledAt = Date.now();
+        app.child.kill('SIGTERM');
+
+        // Inside the delay: still accepting, and the app knows it is going
+        await waitFor(async () => (await get(app.port, '/ready')).status === 503, {
+          timeout: 800,
+          interval: 25,
+          description: 'a 503 from the readiness route',
+        });
+        expect(Date.now() - signalledAt).toBeLessThan(900);
+        expect((await get(app.port)).status).toBe(200);
+        // The hook has run in every isolate, and nothing has closed yet
+        await waitFor(() => count(app.marks(), `onShutdown-SIGTERM ${servingRole}`) >= 1, {
+          timeout: 800,
+          description: 'onShutdown hooks',
+        });
+        expect(app.marks().filter(line => line.startsWith('onClose'))).toEqual([]);
+
+        // Past the delay the listener is closed; the request in flight is not
+        await waitFor(() => refused(app.port), { timeout: 3000, description: 'listener closed' });
+        expect(Date.now() - signalledAt).toBeGreaterThanOrEqual(1000);
+        const answered = await slow;
+        expect(answered.status).toBe(200);
+        expect(answered.body.slow).toBe(true);
+
+        // Out as soon as it has finished, not at the end of the timeout
+        expect(await app.exit).toBe(0);
+        expect(Date.now() - signalledAt).toBeLessThan(5000);
+
+        const marks = app.marks();
+        expect(marks.filter(line => line.startsWith('onShutdown-SIGTERM'))).toHaveLength(isolates);
+        expect(marks.filter(line => line.startsWith('onClose'))).toHaveLength(isolates);
+        expect(marks.findIndex(line => line.startsWith('onShutdown'))).toBeLessThan(
+          marks.findIndex(line => line.startsWith('onClose'))
+        );
+        expect(app.output()).not.toMatch(/deadline/i);
+      },
+      60000
+    );
+  }
+
+  // Ctrl-C in a terminal signals the whole process group: the worker
+  // processes hear it at the same moment as the primary, not from it. They
+  // serve through the delay all the same, and close when the primary says.
+  itPosix(
+    'server.shutdown: worker processes signalled together with the primary (Ctrl-C) serve through the delay too',
+    async () => {
+      const app = await startLifecycle({
+        ENGINE: 'node',
+        SHUTDOWN_DELAY: '1000',
+        SHUTDOWN_TIMEOUT: '6000',
+        SLOW_MS: '2500',
+      });
+      await waitFor(serving(app.port), { timeout: 10000, description: 'first response' });
+      await waitFor(() => count(app.marks(), 'load worker-process') >= 2, {
+        description: 'both workers loaded',
+      });
+
+      const slow = get(app.port, '/slow');
+      await new Promise(r => setTimeout(r, 100));
+      const signalledAt = Date.now();
+      process.kill(-app.child.pid!, 'SIGINT');
+
+      await waitFor(async () => (await get(app.port, '/ready')).status === 503, {
+        timeout: 800,
+        description: 'a 503 from the readiness route',
+      });
+      expect((await get(app.port)).status).toBe(200);
+      expect(Date.now() - signalledAt).toBeLessThan(900);
+
+      expect((await slow).status).toBe(200);
+      expect(await app.exit).toBe(0);
+      expect(Date.now() - signalledAt).toBeGreaterThanOrEqual(1000);
+
+      // Each isolate ran its hooks once, whichever way it heard
+      const marks = app.marks();
+      expect(marks.filter(line => line.startsWith('onShutdown-'))).toHaveLength(3);
+      expect(count(marks, 'onClose worker-process')).toBe(2);
+    },
+    60000
+  );
+
+  // A worker process the application forked itself is stopped by signals
+  // alone. By default Moro's handlers close the app in it;
+  // server.gracefulShutdown: false leaves the signals to the application
+  // there, as it does in a single process.
+  for (const graceful of [true, false]) {
+    itPosix(
+      `a worker the application forked itself: ${
+        graceful
+          ? 'SIGTERM closes the app in it'
+          : "with server.gracefulShutdown: false the signal is the application's"
+      }`,
+      async () => {
+        const scratch = mkdtempSync(join(tmpdir(), 'moro-self-forked-'));
+        const marksFile = join(scratch, 'marks');
+        const port = lifecyclePort();
+        const c = spawn(
+          process.execPath,
+          [join(__dirname, '..', 'fixtures', 'cluster', 'self-forked.mjs')],
+          {
+            env: {
+              ...process.env,
+              NODE_ENV: 'test',
+              PORT: String(port),
+              MARKS: marksFile,
+              TMPDIR: scratch,
+              ...(graceful ? {} : { GRACEFUL: 'false' }),
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+            detached: true,
+          }
+        );
+        child = c;
+        try {
+          const workerPid = await new Promise<number>((resolve, reject) => {
+            let out = '';
+            c.stdout!.on('data', d => {
+              out += d;
+              const ready = out.match(/WORKER_READY (\d+)/);
+              if (ready) resolve(Number(ready[1]));
+            });
+            c.once('exit', code => reject(new Error(`fixture exited ${code} before ready`)));
+            setTimeout(() => reject(new Error('fixture did not become ready')), 20000).unref();
+          });
+          await waitFor(serving(port), { timeout: 10000, description: 'first response' });
+
+          const exited = new Promise(resolve => c.once('exit', resolve));
+          process.kill(workerPid, 'SIGTERM');
+          await exited;
+
+          const marks = readFileSync(marksFile, 'utf8').split('\n').filter(Boolean);
+          expect(marks).toEqual(
+            graceful
+              ? ['onShutdown-SIGTERM', 'onClose', 'worker-exit 0']
+              : ['application-handler', 'worker-exit 0']
+          );
+        } finally {
+          rmSync(scratch, { recursive: true, force: true });
+        }
+      },
+      60000
+    );
+  }
+
+  itPosix(
+    'server.shutdown not set: the listener closes at once and a request still running 2 s later is cut',
+    async () => {
+      const app = await startLifecycle({ CLUSTER: '0', SLOW_MS: '4000' });
+      await waitFor(serving(app.port), { timeout: 10000, description: 'first response' });
+
+      const slow = get(app.port, '/slow').then(
+        response => `answered ${response.status}`,
+        () => 'cut'
+      );
+      await new Promise(r => setTimeout(r, 100));
+      const signalledAt = Date.now();
+      app.child.kill('SIGTERM');
+
+      await waitFor(() => refused(app.port), { timeout: 1000, description: 'listener closed' });
+      expect(Date.now() - signalledAt).toBeLessThan(1000);
+      expect(await slow).toBe('cut');
+      expect(await app.exit).toBe(0);
+      const took = Date.now() - signalledAt;
+      expect(took).toBeGreaterThanOrEqual(1900);
+      expect(took).toBeLessThan(3500);
+    },
+    60000
+  );
+
   itThreads(
     'SIGTERM stops an idle thread cluster well inside the worker deadline, onClose hooks run in every isolate',
     async () => {

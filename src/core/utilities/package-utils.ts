@@ -92,6 +92,9 @@ export interface EngineCapabilities {
   /** updateSsl(serverId, ssl) exists: certificate rotation without a restart
    *  (engine >= 1.1.8). Gates app.reloadTLS() on the engine. */
   tlsReload: boolean;
+  /** ssl.crl and ssl.maxVersion are honoured (engine >= 1.2.0). Without it
+   *  the two are named in the start-up warning as not applied. */
+  tlsCrl: boolean;
   /** setStaticRoute()/clearStaticRoutes() exist. Used for a literal body
    *  given to the route builder's .handler() when the route has nothing
    *  else configured, because a static route bypasses middleware, hooks,
@@ -159,6 +162,7 @@ const CAP_KEYS = [
   'responseLimits',
   'tlsPolicy',
   'tlsReload',
+  'tlsCrl',
   'staticRoutes',
   'responseTemplates',
   'asyncNotify',

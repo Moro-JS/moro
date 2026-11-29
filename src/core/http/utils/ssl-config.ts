@@ -36,6 +36,8 @@ export interface SSLConfigInput {
   ecdhCurve?: string;
   sigalgs?: string;
   crl?: string | Buffer | Array<string | Buffer>;
+  /** Session-ticket keys: 48 bytes, or their base64 or hex text (see readTicketKeys). */
+  ticketKeys?: Buffer | Uint8Array | string;
   /**
    * Watch the key/cert (and CA) files and reload the certificate when they
    * change (`app.reloadTLS()` under the hood), the way an ACME client rotates
@@ -62,6 +64,8 @@ export interface NormalizedSSLConfig {
   ecdhCurve?: string | undefined;
   sigalgs?: string | undefined;
   crl?: string | Buffer | Array<string | Buffer> | undefined;
+  /** Always the 48 bytes themselves, whichever form the config gave. */
+  ticketKeys?: Buffer | undefined;
 }
 
 /**
@@ -91,6 +95,7 @@ export const NODE_TLS_OPTION_KEYS = [
   'ca',
   'passphrase',
   ...TLS_POLICY_KEYS,
+  'ticketKeys',
 ] as const;
 
 /** server.ssl as Node's tls.createServer / tls.createSecureContext take it. */
@@ -108,29 +113,34 @@ export interface NodeTlsOptions {
   ecdhCurve?: string;
   sigalgs?: string;
   crl?: string | Buffer | Array<string | Buffer>;
+  ticketKeys?: Buffer;
 }
 
-/**
- * Policy keys the native engine has no option for. `ciphers` and `ecdhCurve`
- * are applied by engines that report the `tlsPolicy` capability.
- */
-const ENGINE_UNSUPPORTED_POLICY_KEYS = [
-  'maxVersion',
-  'honorCipherOrder',
-  'sigalgs',
-  'crl',
-] as const;
+// What the native engine applies of the handshake policy, by the capability
+// that says so: `ciphers` and `ecdhCurve` with `tlsPolicy`, `maxVersion` and
+// `crl` with `tlsCrl` (@morojs/engine 1.2.0). It has no option for `sigalgs`.
+// The server's cipher order is the only order it has, so `honorCipherOrder:
+// true` is what it does anyway and only `false` goes unapplied.
 const ENGINE_TLS_POLICY_CAPABILITY_KEYS = ['ciphers', 'ecdhCurve'] as const;
+const ENGINE_TLS_CRL_CAPABILITY_KEYS = ['maxVersion', 'crl'] as const;
 
 /**
  * The keys of a normalized config that the native engine will not apply:
- * those it has no option for, and the cipher / curve policy on an engine
- * build without the `tlsPolicy` capability. Empty when everything that is set
- * reaches the engine.
+ * `sigalgs`, `honorCipherOrder: false`, and the keys of a capability
+ * (`tlsPolicy`, `tlsCrl`) this engine build does not report. Empty when
+ * everything that is set reaches the engine.
  */
-export function engineUnappliedSSLKeys(ssl: NormalizedSSLConfig, tlsPolicy: boolean): string[] {
-  const keys: string[] = ENGINE_UNSUPPORTED_POLICY_KEYS.filter(key => ssl[key] !== undefined);
-  if (!tlsPolicy) {
+export function engineUnappliedSSLKeys(
+  ssl: NormalizedSSLConfig,
+  caps: { tlsPolicy?: boolean; tlsCrl?: boolean }
+): string[] {
+  const keys: string[] = [];
+  if (!caps.tlsCrl) {
+    keys.push(...ENGINE_TLS_CRL_CAPABILITY_KEYS.filter(key => ssl[key] !== undefined));
+  }
+  if (ssl.honorCipherOrder === false) keys.push('honorCipherOrder');
+  if (ssl.sigalgs !== undefined) keys.push('sigalgs');
+  if (!caps.tlsPolicy) {
     keys.push(...ENGINE_TLS_POLICY_CAPABILITY_KEYS.filter(key => ssl[key] !== undefined));
   }
   return keys;
@@ -151,6 +161,7 @@ const APPLIED_SSL_KEYS: ReadonlySet<string> = new Set([
   'ca',
   'passphrase',
   ...TLS_POLICY_KEYS,
+  'ticketKeys',
   'library',
   'watch',
 ]);
@@ -174,12 +185,39 @@ export function unappliedSSLKeysWarning(path: string, keys: string[]): string {
     `the TLS listener runs without ${keys.length > 1 ? 'them' : 'it'}. ` +
     `Supported keys: key/cert/ca (or keyFile/certFile/caFile), passphrase, minVersion, ` +
     `maxVersion, requestCert, rejectUnauthorized, ciphers, honorCipherOrder, ecdhCurve, ` +
-    `sigalgs, crl, library, watch.`
+    `sigalgs, crl, ticketKeys, library, watch.`
   );
 }
 
 const toArray = <T>(v: T | T[] | undefined): T[] | undefined =>
   v === undefined ? undefined : Array.isArray(v) ? v : [v];
+
+const TICKET_KEYS_BYTES = 48;
+
+/**
+ * `ticketKeys` as the 48 bytes every TLS layer takes (Node's layout: a
+ * 16-byte key name, a 16-byte HMAC secret, a 16-byte AES key). Given as the
+ * bytes themselves, or as text for a value that arrives through an
+ * environment variable: 64 characters of base64 (`openssl rand -base64 48`)
+ * or 96 of hex. Anything else throws, naming `path` and never the value.
+ */
+export function readTicketKeys(value: unknown, path: string): Buffer {
+  let bytes: Buffer | undefined;
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (/^[0-9a-fA-F]{96}$/.test(text)) bytes = Buffer.from(text, 'hex');
+    else if (/^[A-Za-z0-9+/_-]{64}$/.test(text)) bytes = Buffer.from(text, 'base64');
+  } else if (value instanceof Uint8Array) {
+    bytes = Buffer.from(value);
+  }
+  if (!bytes || bytes.length !== TICKET_KEYS_BYTES) {
+    throw new Error(
+      `${path} must be exactly ${TICKET_KEYS_BYTES} bytes: a Buffer, or those bytes as ` +
+        `base64 (64 characters) or hex (96 characters)`
+    );
+  }
+  return bytes;
+}
 
 /**
  * Normalize the two historical SSL shapes into one. `serverSsl`
@@ -228,6 +266,13 @@ export function normalizeSSLConfig(
     ecdhCurve: src.ecdhCurve,
     sigalgs: src.sigalgs,
     crl: src.crl,
+    ticketKeys:
+      src.ticketKeys === undefined || src.ticketKeys === null
+        ? undefined
+        : readTicketKeys(
+            src.ticketKeys,
+            `${serverSsl ? 'server.ssl' : 'options.https'}.ticketKeys`
+          ),
   };
 
   const hasKey = Boolean(out.key || out.keyFile);
@@ -268,10 +313,11 @@ export function sslForNode(ssl: NormalizedSSLConfig): NodeTlsOptions {
     ...(ssl.ecdhCurve && { ecdhCurve: ssl.ecdhCurve }),
     ...(ssl.sigalgs && { sigalgs: ssl.sigalgs }),
     ...(ssl.crl !== undefined && { crl: ssl.crl }),
+    ...(ssl.ticketKeys && { ticketKeys: ssl.ticketKeys }),
   };
 }
 
-/** Several PEM certificates as one PEM bundle. */
+/** Several PEM blocks (certificates, revocation lists) as one PEM bundle. */
 function pemBundle(parts: Array<string | Buffer>): Buffer {
   const chunks: Buffer[] = [];
   for (const part of parts) {
@@ -297,8 +343,8 @@ function splitCiphers(ciphers: string): { list: string; suites: string } {
 
 /**
  * Project for the native @morojs/engine serve() options.ssl, which accepts
- * BOTH shapes (file paths and inline PEM) and prefers inline. Pass everything
- * through; the engine decides.
+ * BOTH shapes (file paths and inline PEM) and prefers inline. Everything the
+ * engine has an option for is passed through; the engine decides.
  *
  * The engine takes ONE CA per slot (`ca_file_name` / `ca`). A list of
  * certificates is handed over as one PEM bundle, which the engine reads in
@@ -319,11 +365,19 @@ export function sslForEngine(ssl: NormalizedSSLConfig): Record<string, unknown> 
   }
   if (ssl.passphrase) out.passphrase = ssl.passphrase;
   if (ssl.minVersion) out.minVersion = ssl.minVersion;
+  if (ssl.maxVersion) out.maxVersion = ssl.maxVersion;
   if (ssl.requestCert !== undefined) out.requestCert = ssl.requestCert;
   if (ssl.rejectUnauthorized !== undefined) out.rejectUnauthorized = ssl.rejectUnauthorized;
-  // Cipher and curve policy (engines with the tlsPolicy capability). The
-  // other policy keys have no engine option: engineUnappliedSSLKeys() names
-  // them for the start-up warning.
+  // Revocation lists: the engine takes one PEM value holding one list or
+  // several, so a list of them is handed over as one bundle, like `ca`.
+  if (ssl.crl !== undefined) {
+    const lists = toArray(ssl.crl) ?? [];
+    if (lists.length === 1 && lists[0] !== undefined) out.crl = lists[0];
+    else if (lists.length > 1) out.crl = pemBundle(lists);
+  }
+  if (ssl.ticketKeys) out.ticketKeys = ssl.ticketKeys;
+  // Cipher and curve policy. What an engine build does not apply of the
+  // policy, engineUnappliedSSLKeys() names for the start-up warning.
   if (ssl.ciphers) {
     const { list, suites } = splitCiphers(ssl.ciphers);
     if (list) out.ciphers = list;

@@ -111,6 +111,7 @@ export type { WorkersEnv, WorkersContext } from './core/runtime/cloudflare-worke
 
 // Core exports
 export { MoroHttpServer, MoroEngineServer } from './core/http/index.js';
+export type { EngineStats } from './core/http/index.js';
 export { middleware } from './core/middleware/built-in/index.js';
 
 // Re-declared (not re-exported) so the @deprecated tag reaches consumers:

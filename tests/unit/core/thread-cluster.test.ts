@@ -384,6 +384,42 @@ describe('thread-cluster', () => {
       expect(primary.workers.size).toBe(0);
     });
 
+    it('announce() tells every worker that the process was asked to stop, and closes none', () => {
+      const { primary, spawned } = primaryWith();
+      primary.start();
+      spawned[0].ready();
+      spawned[1].ready();
+
+      primary.announce('SIGTERM');
+
+      for (const worker of spawned) {
+        expect(worker.posted).toEqual([
+          { channel: CLUSTER_CHANNEL, type: 'draining', signal: 'SIGTERM' },
+        ]);
+        expect(worker.terminated).toBe(false);
+      }
+      expect(primary.workers.size).toBe(2);
+    });
+
+    it('announce() also reaches a worker that becomes ready afterwards', () => {
+      const { primary, spawned } = primaryWith();
+      primary.start();
+      spawned[0].ready();
+
+      primary.announce('SIGINT');
+      expect(spawned[1].posted).toEqual([
+        { channel: CLUSTER_CHANNEL, type: 'draining', signal: 'SIGINT' },
+      ]);
+
+      // The second worker finishes starting only now: it is told again, as a
+      // worker that had not been listening when the first notice was posted
+      spawned[1].posted.length = 0;
+      spawned[1].ready();
+      expect(spawned[1].posted).toEqual([
+        { channel: CLUSTER_CHANNEL, type: 'draining', signal: 'SIGINT' },
+      ]);
+    });
+
     it('shutdown() resolves without terminating when every worker drains', async () => {
       const { primary, spawned } = primaryWith();
       primary.start();
@@ -792,6 +828,32 @@ describe('thread-cluster', () => {
       expect(two.calls).toEqual(['close-final']);
       expect(posted).toEqual([{ channel: CLUSTER_CHANNEL, type: 'closed', threadId: 7 }]);
       expect(stats().released).toBe(1);
+    });
+
+    it("'draining' tells every app of the worker, which serve on until 'shutdown'", async () => {
+      const { say, posted, app, flush, stats } = hubWith();
+      const one = app(3000);
+      const two = app(3001);
+      const told: string[] = [];
+      one.a.onDraining(signal => void told.push(`3000 ${signal}`));
+      two.a.onDraining(() => {
+        throw new Error('a handler that fails must not stop the others');
+      });
+
+      say({ type: 'draining', signal: 'SIGTERM' });
+      await flush();
+
+      expect(told).toEqual(['3000 SIGTERM']);
+      expect(one.calls).toEqual([]);
+      expect(two.calls).toEqual([]);
+      expect(one.a.active).toBe(true);
+      expect(posted).toEqual([]);
+      expect(stats().released).toBe(0);
+
+      say({ type: 'shutdown' });
+      await flush();
+      expect(one.calls).toEqual(['close-final']);
+      expect(two.calls).toEqual(['close-final']);
     });
 
     it("'close' closes one app and the worker serves on; 'open' has it listen again", async () => {

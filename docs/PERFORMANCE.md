@@ -696,7 +696,10 @@ and the other services of the primary stop, and the process exits with
 code 0. Each worker runs its own `app.close()`, so `onClose` hooks run once
 in every worker as well, and requests in flight get 2 seconds to finish. The
 primary waits up to 3 seconds for the workers and ends the ones still
-running. A second signal exits at once. `app.close()` called from your own
+running. Both durations follow `server.shutdown.timeout`, and
+`server.shutdown.delay` keeps the workers serving for a while after the
+signal, which is what a rolling deploy behind a load balancer needs (see
+[`server.shutdown`](./CONFIGURATION_REFERENCE.md#server-section)). A second signal exits at once. `app.close()` called from your own
 code in the primary stops the workers the same way, without exiting. A
 `process.on('SIGTERM', ...)` handler in your entry script runs in the primary
 only when the workers are threads, because a worker thread receives no
@@ -852,11 +855,35 @@ app.use(
   middleware.prometheus({
     endpoint: '/metrics',
     includeProcessMetrics: true, // process, heap and uptime gauges (default)
+    includeEngineMetrics: true, // the native engine's figures (default)
     // Restrict who may scrape it
     authorize: req => req.headers.authorization === `Bearer ${process.env.METRICS_TOKEN}`,
   })
 );
 ```
+
+On the native engine the output also carries the engine's own figures, which
+no request counter can show: a connection the engine closes to stay within
+`server.limits.memoryBudget` never reaches a handler.
+
+| Series                                                   | Type    | What it is                                                           |
+| -------------------------------------------------------- | ------- | -------------------------------------------------------------------- |
+| `moro_engine_connections`                                | gauge   | Connections open now                                                 |
+| `moro_engine_connections_resting`                        | gauge   | Of those, between requests and holding no buffers                    |
+| `moro_engine_buffer_bytes`                               | gauge   | Bytes held in buffers: requests arriving, responses not yet taken    |
+| `moro_engine_buffer_limit_bytes`                         | gauge   | This thread's part of the memory budget (`+Inf` with the budget off) |
+| `moro_engine_connections_closed_total{reason="shed"}`    | counter | Closed while a request was arriving (503, close code 1013, GOAWAY)   |
+| `moro_engine_connections_closed_total{reason="evicted"}` | counter | Closed, while the thread was short, for data that had stopped moving |
+| `moro_engine_connections_closed_total{reason="refused"}` | counter | Linux: closed as they were accepted, with a reset and no response    |
+| `moro_engine_loop_turns_cut_total`                       | counter | Linux: loop turns that ran out of time with sockets still to serve   |
+| `moro_engine_loop_sockets_waiting`                       | gauge   | Linux: sockets waiting for a later loop turn                         |
+
+They are the figures of the thread that answers the scrape, like every other
+series here: in a clustered app each scrape reaches one worker. An alert on
+`rate(moro_engine_connections_closed_total[5m]) > 0` says the server is
+shedding load; `app.getEngineStats()` returns the same figures in code. The
+Node.js and HTTP/2 servers have no such figures and add no `moro_engine_*`
+series.
 
 ### Performance Logging
 

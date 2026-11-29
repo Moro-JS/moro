@@ -10,13 +10,8 @@ import { requireBuiltin } from '../utilities/builtin.js';
 import { defaultLeaderLockPath } from './default-paths.js';
 import { redisClientFlavour, type RedisClientFlavour } from '../utilities/redis-client.js';
 
-// worker_threads on first use (core/utilities/builtin.ts). node:cluster is
-// never loaded here: a cluster worker is exactly a process with
-// NODE_UNIQUE_ID in its environment (that is how node:cluster itself decides
-// isWorker), and asking cluster would pull child_process/dgram/net (~7 MB)
-// into every app that starts the job scheduler.
+// worker_threads on first use (core/utilities/builtin.ts).
 const wt = () => requireBuiltin<typeof import('worker_threads')>('worker_threads');
-const isClusterWorkerProcess = () => process.env.NODE_UNIQUE_ID !== undefined;
 
 // The lock names the host, pid and (on Kubernetes) pod of the leader: owner-only
 const LOCK_FILE_MODE = 0o600;
@@ -66,6 +61,8 @@ export class LeaderElection extends EventEmitter {
   private redisFlavour: RedisClientFlavour | undefined;
   private isShuttingDown = false;
   private lockAcquireAttempts = 0;
+  // Leader by options.forceLeader: whatever the lock says
+  private forced = false;
 
   private static readonly REDIS_LOCK_KEY = 'moro:jobs:leader:lock';
 
@@ -118,6 +115,7 @@ return 0`;
     // Force leader mode (for dev/testing)
     if (options.forceLeader) {
       this.isLeader = true;
+      this.forced = true;
       this.logger.warn('Leader election forced - running as leader');
     }
 
@@ -173,21 +171,13 @@ return 0`;
    * Check if this process should participate in leader election
    */
   private shouldParticipate(): boolean {
-    // Only the main thread of a non-worker process can be leader. Under
-    // thread clustering that is exactly the cluster primary (its worker
-    // threads are !isMainThread); under process clustering it is the primary
-    // process (workers have cluster.isWorker). Either way the scheduler runs
-    // in the primary (Moro.startPrimaryServices), so one participant per
-    // cluster - no change needed for threads.
-    if (!wt().isMainThread) {
-      return false;
-    }
-
-    if (isClusterWorkerProcess()) {
-      return false;
-    }
-
-    return true;
+    // Only a main thread can be leader. Under performance.clustering the
+    // scheduler is started in the primary alone (Moro.startPrimaryServices),
+    // whichever kind its workers are, so there is one participant per
+    // cluster. Worker processes an application forks itself with node:cluster
+    // each run the app whole: each takes part, and the lock makes one of them
+    // the leader.
+    return wt().isMainThread;
   }
 
   /**
@@ -230,10 +220,9 @@ return 0`;
    * Try to acquire file-based lock
    *
    * Uses O_EXCL (open flag 'wx') for the common "no lock yet" case so exactly one
-   * instance can win the create race. An expired lock is taken over via an atomic
-   * temp-write + rename. A takeover race between two instances is a last-writer-wins
-   * rename, which is then reconciled by the periodic verifyLeadership() check and the
-   * ownership-checked heartbeat below, so a single leader is still guaranteed.
+   * instance can win the create race. An expired lock is taken over by the one
+   * instance that wins the claim on it (takeOver() below), so two instances that
+   * find the same expired lock do not both become leader.
    */
   private async tryAcquireFileLock(): Promise<boolean> {
     if (!this.lockPath) {
@@ -287,7 +276,7 @@ return 0`;
         // creating the lock and writing it (or when it dies there), and
         // anything else is not a lock we wrote. It carries no heartbeat, so
         // its age is the file's own modification time.
-        return await this.takeOverIfFileIsStale(serialized, lockInfo, 'unreadable');
+        return await this.takeOverIfFileIsStale(lockData, serialized, lockInfo, 'unreadable');
       }
 
       const lockAge = Date.now() - new Date(existingLeader.lastHeartbeat).getTime();
@@ -295,7 +284,7 @@ return 0`;
       if (lockAge < 0) {
         // A heartbeat from the future (clock skew, or a planted lock) can never
         // expire by its own timestamp; judge it by the file's modification time.
-        return await this.takeOverIfFileIsStale(serialized, lockInfo, 'future-dated');
+        return await this.takeOverIfFileIsStale(lockData, serialized, lockInfo, 'future-dated');
       }
 
       if (lockAge < this.lockTimeout) {
@@ -308,13 +297,14 @@ return 0`;
         return false;
       }
 
-      // Lock expired — take over with an atomic temp-write + rename.
+      // Lock expired: one instance takes it over.
+      if (!(await this.takeOver(lockData, serialized))) {
+        return false;
+      }
       this.logger.warn('Leader lock expired, taking over', this.loggerContext, {
         previousLeader: existingLeader.instanceId,
         lockAge,
       });
-
-      await this.atomicWriteLock(serialized);
       this.leaderInfo = lockInfo;
       return true;
     } catch (error) {
@@ -333,6 +323,7 @@ return 0`;
    * heartbeat) and as stale after that, when it is taken over.
    */
   private async takeOverIfFileIsStale(
+    seen: string,
     serialized: string,
     lockInfo: LeaderInfo,
     reason: 'unreadable' | 'future-dated'
@@ -352,14 +343,78 @@ return 0`;
       return false;
     }
 
+    if (!(await this.takeOver(seen, serialized))) {
+      return false;
+    }
     this.logger.warn(`Leader lock is ${reason} and stale, taking over`, this.loggerContext, {
       lockPath: this.lockPath,
       fileAge,
     });
-
-    await this.atomicWriteLock(serialized);
     this.leaderInfo = lockInfo;
     return true;
+  }
+
+  /**
+   * Replace a lock that was judged expired, as the only instance to do so.
+   *
+   * Writing the new lock over the old one is not exclusive by itself: every
+   * instance that read the expired lock would write, and each would lead
+   * until its next heartbeat found the other's name. So the right to replace
+   * one particular state of the lock is claimed first, with a file created
+   * O_EXCL whose name carries a digest of the content that was judged (`seen`).
+   * Exactly one instance can create it. That instance then checks that the
+   * lock still holds what it judged - an instance that claims after another
+   * has finished finds the new leader's lock there, and stops - and only then
+   * writes its own. The claim is removed when it is done.
+   *
+   * Returns true when this instance's lock is in place.
+   */
+  private async takeOver(seen: string, serialized: string): Promise<boolean> {
+    if (!this.lockPath) {
+      throw new Error('Lock path not configured');
+    }
+
+    const digest = crypto.createHash('sha256').update(seen).digest('hex').slice(0, 16);
+    const claimPath = `${this.lockPath}.${digest}.claim`;
+
+    try {
+      const handle = await fs.promises.open(claimPath, 'wx', LOCK_FILE_MODE);
+      await handle.close();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+        throw error;
+      }
+      // Another instance is taking this lock over now - or died while it was.
+      // A claim lives for milliseconds; one that has outlived the lock
+      // timeout is removed, and the next round claims afresh.
+      try {
+        const stats = await fs.promises.stat(claimPath);
+        if (Date.now() - stats.mtimeMs >= this.lockTimeout) {
+          await fs.promises.unlink(claimPath);
+        }
+      } catch {
+        // already gone
+      }
+      return false;
+    }
+
+    try {
+      let current: string;
+      try {
+        current = await fs.promises.readFile(this.lockPath, 'utf-8');
+      } catch {
+        // Released in the meantime: the next round creates it
+        return false;
+      }
+      if (current !== seen) {
+        // Taken over already, by the instance that claimed before this one
+        return false;
+      }
+      await this.atomicWriteLock(serialized);
+      return true;
+    } finally {
+      await fs.promises.unlink(claimPath).catch(() => {});
+    }
   }
 
   /**
@@ -669,6 +724,56 @@ return 0`;
       this.logger.error('Failed to verify leadership', this.loggerContext, { error });
       await this.stepDown();
     }
+  }
+
+  /**
+   * Ask the lock itself, before work that only the leader may do: true when
+   * this instance is the leader and the lock still names it.
+   *
+   * The heartbeat finds a lost lock within its interval; a job that is due
+   * now cannot wait for that. With the file strategy the lock is read here,
+   * and an instance the lock no longer names steps down at once instead of
+   * running the job a second time beside the instance it does name. A Redis
+   * lock is acquired with SET NX and expires on the server, so it cannot be
+   * held by two instances and is not read again here.
+   */
+  public async confirmLeadership(): Promise<boolean> {
+    if (!this.isCurrentLeader()) {
+      return false;
+    }
+    if (this.forced || this.strategy !== 'file' || !this.lockPath) {
+      return true;
+    }
+
+    let owner: unknown;
+    try {
+      const lockData = await fs.promises.readFile(this.lockPath, 'utf-8');
+      try {
+        owner = (JSON.parse(lockData) as LeaderInfo | null)?.instanceId;
+      } catch {
+        // Not a lock this instance wrote: its own is always whole
+        owner = undefined;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        // The lock could not be read, which says nothing about whose it is:
+        // the heartbeat decides
+        return this.isCurrentLeader();
+      }
+      owner = undefined;
+    }
+
+    if (owner === this.instanceId) {
+      return this.isCurrentLeader();
+    }
+    if (this.isLeader) {
+      this.logger.warn('Lost leadership', this.loggerContext, {
+        instanceId: this.instanceId,
+        lockHeldBy: owner,
+      });
+      await this.stepDown();
+    }
+    return false;
   }
 
   /**

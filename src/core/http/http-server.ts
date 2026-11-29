@@ -1315,6 +1315,7 @@ export class MoroHttpServer {
       minVersion?: string;
       requestCert?: boolean;
       rejectUnauthorized?: boolean;
+      ticketKeys?: Buffer;
     };
     limits?: HttpRuntimeLimits;
   }) {
@@ -2262,6 +2263,7 @@ export class MoroHttpServer {
     minVersion?: string;
     requestCert?: boolean;
     rejectUnauthorized?: boolean;
+    ticketKeys?: Buffer;
   }): void {
     const server = this.server as any;
     if (typeof server.setSecureContext !== 'function') {

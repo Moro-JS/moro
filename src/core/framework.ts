@@ -48,6 +48,7 @@ import {
   type NormalizedSSLConfig,
   type SSLConfigInput,
 } from './http/utils/ssl-config.js';
+import type { EngineStats } from './http/utils/engine-stats.js';
 import { clientAddress, compileTrustProxy } from './http/utils/trust-proxy.js';
 import {
   helmetOptionsFromConfig,
@@ -290,9 +291,12 @@ export class Moro extends EventEmitter {
               'TLS'
             );
           }
-          // Policy keys the engine has no option for are named, once, so a
+          // Policy keys the engine does not apply are named, once, so a
           // policy that is configured and absent is never silent.
-          const unapplied = engineUnappliedSSLKeys(ssl, caps?.tlsPolicy === true);
+          const unapplied = engineUnappliedSSLKeys(ssl, {
+            tlsPolicy: caps?.tlsPolicy === true,
+            tlsCrl: caps?.tlsCrl === true,
+          });
           if (unapplied.length > 0) {
             this.logger.warn(
               `server.ssl.${unapplied.join(', server.ssl.')} ${unapplied.length > 1 ? 'are' : 'is'} ` +
@@ -1553,7 +1557,8 @@ export class Moro extends EventEmitter {
    * listener is touched, so a half-written file or a wrong pair rejects and
    * the current certificate keeps serving; connections that already
    * handshaked are never affected. Policy fields (minVersion, mTLS flags,
-   * passphrase) and the CA carry over unless the update sets them.
+   * passphrase, revocation lists), the session-ticket keys and the CA carry
+   * over unless the update sets them.
    */
   async reloadTLS(ssl?: SSLConfigInput): Promise<void> {
     const current = this.sslConfig;
@@ -1568,8 +1573,10 @@ export class Moro extends EventEmitter {
       }
       const hasCa = Boolean(update.ca || update.caFile);
       next = {
-        // operator policy carries over...
+        // operator policy carries over, and the session-ticket keys with
+        // it: sessions keep resuming across a certificate rotation...
         passphrase: current.passphrase,
+        ticketKeys: current.ticketKeys,
         ...Object.fromEntries(TLS_POLICY_KEYS.map(key => [key, current[key]])),
         // ...as does the CA when the update names none
         ...(hasCa ? {} : { ca: current.ca, caFile: current.caFile }),
@@ -1714,6 +1721,14 @@ export class Moro extends EventEmitter {
    */
   getServerKind(): ServerKind {
     return { ...this.engineInfo };
+  }
+
+  /**
+   * The native engine's run-time figures for this thread, or null when the
+   * app is not served by it.
+   */
+  getEngineStats(): EngineStats | null {
+    return this.usingEngine ? (this.httpServer as MoroEngineServer).getStats() : null;
   }
 
   // Decide which HTTP server to construct. Engine values:

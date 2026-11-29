@@ -1,5 +1,6 @@
 // Prometheus Core - metrics registry and text exposition rendering
 import { getPoolManager } from '../../../pooling/object-pool-manager.js';
+import { listeningEngineStats } from '../../../http/utils/engine-stats.js';
 import { normalizeMethodLabel } from './method-label.js';
 
 export interface PrometheusOptions {
@@ -9,6 +10,12 @@ export interface PrometheusOptions {
   includeProcessMetrics?: boolean;
   /** Include framework object-pool and route-cache metrics (default true) */
   includePoolMetrics?: boolean;
+  /**
+   * Include the native engine's figures when the app is served by it:
+   * connections, the buffer budget and the connections closed to stay within
+   * it (default true). Nothing is added on the Node.js servers.
+   */
+  includeEngineMetrics?: boolean;
   /** Histogram bucket upper bounds in seconds */
   buckets?: number[];
   /**
@@ -39,6 +46,7 @@ export class PrometheusCore {
   private readonly buckets: number[];
   private readonly includeProcessMetrics: boolean;
   private readonly includePoolMetrics: boolean;
+  private readonly includeEngineMetrics: boolean;
   private requestCounts = new Map<string, number>();
   private durations = new Map<string, HistogramSeries>();
 
@@ -46,6 +54,7 @@ export class PrometheusCore {
     this.buckets = options.buckets ?? DEFAULT_BUCKETS;
     this.includeProcessMetrics = options.includeProcessMetrics !== false;
     this.includePoolMetrics = options.includePoolMetrics !== false;
+    this.includeEngineMetrics = options.includeEngineMetrics !== false;
   }
 
   recordRequest(method: string, statusCode: number, durationMs: number): void {
@@ -133,6 +142,48 @@ export class PrometheusCore {
       lines.push('# HELP moro_route_cache_misses_total Route cache misses');
       lines.push('# TYPE moro_route_cache_misses_total counter');
       lines.push(`moro_route_cache_misses_total ${stats.routeCache.misses}`);
+    }
+
+    // The native engine's own figures, for the thread that renders this
+    // (one worker of a clustered app). Absent on the Node.js servers.
+    const engine = this.includeEngineMetrics ? listeningEngineStats() : null;
+    if (engine) {
+      const budget = engine.memoryBudget;
+      // The exposition format writes an unbounded value as +Inf
+      const bytes = (value: number) => (value === Infinity ? '+Inf' : String(value));
+      lines.push('# HELP moro_engine_connections Connections the native engine holds open');
+      lines.push('# TYPE moro_engine_connections gauge');
+      lines.push(`moro_engine_connections ${engine.connections.open}`);
+      lines.push(
+        '# HELP moro_engine_connections_resting Open connections between requests, holding no buffers'
+      );
+      lines.push('# TYPE moro_engine_connections_resting gauge');
+      lines.push(`moro_engine_connections_resting ${engine.connections.resting}`);
+      lines.push(
+        '# HELP moro_engine_buffer_bytes Bytes held in buffers for peers: requests arriving, responses not yet taken'
+      );
+      lines.push('# TYPE moro_engine_buffer_bytes gauge');
+      lines.push(`moro_engine_buffer_bytes ${budget.held}`);
+      lines.push(
+        '# HELP moro_engine_buffer_limit_bytes Share of server.limits.memoryBudget for this thread'
+      );
+      lines.push('# TYPE moro_engine_buffer_limit_bytes gauge');
+      lines.push(`moro_engine_buffer_limit_bytes ${bytes(budget.limit)}`);
+      lines.push(
+        '# HELP moro_engine_connections_closed_total Connections closed to stay within the memory budget'
+      );
+      lines.push('# TYPE moro_engine_connections_closed_total counter');
+      lines.push(`moro_engine_connections_closed_total{reason="shed"} ${budget.shed}`);
+      lines.push(`moro_engine_connections_closed_total{reason="evicted"} ${budget.evicted}`);
+      lines.push(`moro_engine_connections_closed_total{reason="refused"} ${budget.refused}`);
+      lines.push(
+        '# HELP moro_engine_loop_turns_cut_total Loop turns that ran out of time with sockets still to serve'
+      );
+      lines.push('# TYPE moro_engine_loop_turns_cut_total counter');
+      lines.push(`moro_engine_loop_turns_cut_total ${engine.loop.cut}`);
+      lines.push('# HELP moro_engine_loop_sockets_waiting Sockets waiting for a later loop turn');
+      lines.push('# TYPE moro_engine_loop_sockets_waiting gauge');
+      lines.push(`moro_engine_loop_sockets_waiting ${engine.loop.waiting}`);
     }
 
     return lines.join('\n') + '\n';

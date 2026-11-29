@@ -43,6 +43,60 @@ describe('Prometheus metrics endpoint - integration', () => {
     expect(body).toContain('http_request_duration_seconds_bucket');
     expect(body).toContain('moro_pool_max_size{pool="params"}');
   });
+
+  // The native engine's own figures: the connections it holds, the buffer
+  // budget and what it closed to stay within it. They are the engine's, so a
+  // Node.js server has none to show.
+  (engineLoadable ? it : it.skip)(
+    "adds the native engine's figures when the app is served by it",
+    async () => {
+      await app.use(middleware.prometheus());
+      app.get('/hello', () => ({ ok: true }));
+      await new Promise<void>(resolve => app.listen(port, () => resolve()));
+      expect(app.getServerKind().server).toBe('engine');
+
+      const body = await (await fetch(`http://localhost:${port}/metrics`)).text();
+
+      // The scrape's own connection is the one that is open
+      expect(body).toMatch(/^moro_engine_connections [1-9]\d*$/m);
+      expect(body).toMatch(/^moro_engine_connections_resting \d+$/m);
+      expect(body).toMatch(/^moro_engine_buffer_bytes \d+$/m);
+      expect(body).toMatch(/^moro_engine_buffer_limit_bytes [1-9]\d*$/m);
+      for (const reason of ['shed', 'evicted', 'refused']) {
+        expect(body).toContain(`moro_engine_connections_closed_total{reason="${reason}"} 0`);
+      }
+      expect(body).toMatch(/^moro_engine_loop_turns_cut_total \d+$/m);
+      expect(body).toMatch(/^moro_engine_loop_sockets_waiting \d+$/m);
+      // Every sample belongs to a declared metric
+      for (const name of body.match(/^moro_engine_[a-z_]+/gm) ?? []) {
+        expect(body).toContain(`# TYPE ${name} `);
+      }
+    }
+  );
+
+  it('leaves them out on the Node.js server, and when includeEngineMetrics is false', async () => {
+    await app.close();
+    resetConfig();
+    app = await createApp({ logging: { level: 'error' }, server: { engine: 'node' } });
+    await app.use(middleware.prometheus());
+    await new Promise<void>(resolve => app.listen(port, () => resolve()));
+    expect(app.getServerKind().server).toBe('node');
+    const onNode = await (await fetch(`http://localhost:${port}/metrics`)).text();
+    expect(onNode).toContain('http_requests_total');
+    expect(onNode).not.toContain('moro_engine_');
+
+    if (!engineLoadable) return;
+    await app.close();
+    resetConfig();
+    port = createTestPort();
+    app = await createApp({ logging: { level: 'error' } });
+    await app.use(middleware.prometheus({ includeEngineMetrics: false }));
+    await new Promise<void>(resolve => app.listen(port, () => resolve()));
+    expect(app.getServerKind().server).toBe('engine');
+    const optedOut = await (await fetch(`http://localhost:${port}/metrics`)).text();
+    expect(optedOut).toContain('moro_pool_max_size');
+    expect(optedOut).not.toContain('moro_engine_');
+  });
 });
 
 // One request with an arbitrary method token, written by hand (fetch and
