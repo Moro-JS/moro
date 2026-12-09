@@ -208,8 +208,9 @@ app.engine.tls;
 // { library: 'boringssl', version: '0.20261105.0', date: '2026-11-05', reason: 'default' }
 ```
 
-The bundled BoringSSL is updated through engine releases, which follow
-upstream's snapshots automatically (about every three weeks). Keep
+The bundled BoringSSL is updated through engine releases: each upstream
+snapshot (one every few weeks) is tested automatically and ships in an engine
+release. Keep
 `@morojs/engine` updated as you keep Node.js updated; a TLS server on a build
 more than 180 days old logs a `MORO_ENGINE_TLS_STALE` process warning. The
 Node.js server has one TLS library and ignores `library`.
