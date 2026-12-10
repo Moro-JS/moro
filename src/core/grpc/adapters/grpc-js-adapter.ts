@@ -1,7 +1,11 @@
 // @grpc/grpc-js Adapter Implementation
 // High-performance Node.js gRPC implementation
 
-import { resolveUserPackage, isPackageAvailable } from '../../utilities/package-utils.js';
+import {
+  resolveUserPackage,
+  isPackageAvailable,
+  filePathToImportURL,
+} from '../../utilities/package-utils.js';
 import { createFrameworkLogger } from '../../logger/index.js';
 import { findServiceDefinition, qualifiedServiceName } from '../grpc-adapter.js';
 import type { GrpcAdapter } from '../grpc-adapter.js';
@@ -156,7 +160,7 @@ export class GrpcJsAdapter implements GrpcAdapter {
       // Lazy load @grpc/grpc-js
       if (!loadedGrpcJs) {
         const grpcPath = resolveUserPackage('@grpc/grpc-js');
-        loadedGrpcJs = moduleExports(await import(grpcPath), 'Server');
+        loadedGrpcJs = moduleExports(await import(filePathToImportURL(grpcPath)), 'Server');
         this.logger.info('@grpc/grpc-js loaded successfully', 'Init');
       }
       this.grpcJs = loadedGrpcJs;
@@ -164,7 +168,10 @@ export class GrpcJsAdapter implements GrpcAdapter {
       // Lazy load @grpc/proto-loader
       if (!loadedProtoLoader) {
         const protoLoaderPath = resolveUserPackage('@grpc/proto-loader');
-        loadedProtoLoader = moduleExports(await import(protoLoaderPath), 'load');
+        loadedProtoLoader = moduleExports(
+          await import(filePathToImportURL(protoLoaderPath)),
+          'load'
+        );
         this.logger.info('@grpc/proto-loader loaded successfully', 'Init');
       }
       this.protoLoader = loadedProtoLoader;

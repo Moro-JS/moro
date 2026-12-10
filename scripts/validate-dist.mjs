@@ -35,6 +35,35 @@ try {
   });
   console.log('  ✅ Routes can be registered\n');
 
+  // Test 4: Serve a request
+  console.log('✓ Testing a served request...');
+  const port = 39417;
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('listen() did not call back in 10s')), 10000);
+    app.listen(port, '127.0.0.1', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+  const response = await fetch(`http://127.0.0.1:${port}/test`);
+  const body = await response.json();
+  if (response.status !== 200 || body.message !== 'ok') {
+    throw new Error(`GET /test answered ${response.status} ${JSON.stringify(body)}`);
+  }
+  await app.close();
+  console.log('  ✅ GET /test answered 200\n');
+
+  // Test 5: Load an optional package the way the framework does. The package
+  // is resolved to an absolute path and imported by file URL; on Windows
+  // import() takes nothing else for an absolute path.
+  console.log('✓ Testing optional package loading...');
+  const { loadGraphQL } = await import('../dist/core/graphql/loader.js');
+  const graphql = await loadGraphQL();
+  if (typeof graphql.parse !== 'function') {
+    throw new Error('graphql loaded without its parse export');
+  }
+  console.log('  ✅ Optional package loaded (graphql)\n');
+
   console.log('✅ All validation checks passed!');
   console.log('📦 Built distribution is ready for release.\n');
   process.exit(0);

@@ -17,7 +17,11 @@ import type {
   QueueRetentionOptions,
 } from '../types.js';
 import { JobRetention } from './retention.js';
-import { isPackageAvailable, resolveUserPackage } from '../../utilities/package-utils.js';
+import {
+  isPackageAvailable,
+  resolveUserPackage,
+  filePathToImportURL,
+} from '../../utilities/package-utils.js';
 
 /**
  * Type definitions for BullMQ (loaded dynamically)
@@ -82,13 +86,13 @@ export class BullAdapter extends QueueAdapter {
     try {
       // Load BullMQ
       const bullPath = resolveUserPackage('bullmq');
-      const bullModule = await import(bullPath);
+      const bullModule = await import(filePathToImportURL(bullPath));
       this.Queue = bullModule.Queue;
       this.Worker = bullModule.Worker;
 
       // Load IORedis
       const redisPath = resolveUserPackage('ioredis');
-      const redisModule = await import(redisPath);
+      const redisModule = await import(filePathToImportURL(redisPath));
       this.IORedis = redisModule.default || redisModule;
 
       // Create Redis connection. `username` (a Redis ACL user) and `tls` (the

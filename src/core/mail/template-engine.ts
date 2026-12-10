@@ -9,7 +9,11 @@ import type {
   TemplateEngine,
   TemplateResult,
 } from './types.js';
-import { isPackageAvailable, resolveUserPackage } from '../utilities/package-utils.js';
+import {
+  isPackageAvailable,
+  resolveUserPackage,
+  filePathToImportURL,
+} from '../utilities/package-utils.js';
 
 // Template grammar, scanned ONCE over the template source (after partials are
 // included). A substituted value is appended to the output and never scanned,
@@ -444,7 +448,7 @@ export class TemplateEngineManager {
       }
 
       const handlebarsPath = resolveUserPackage('handlebars');
-      const Handlebars = await import(handlebarsPath);
+      const Handlebars = await import(filePathToImportURL(handlebarsPath));
 
       this.engine = {
         render: async (template: string, data: Record<string, any>) => {
@@ -467,7 +471,7 @@ export class TemplateEngineManager {
       }
 
       const ejsPath = resolveUserPackage('ejs');
-      const ejs = await import(ejsPath);
+      const ejs = await import(filePathToImportURL(ejsPath));
 
       this.engine = {
         render: async (template: string, data: Record<string, any>) => {

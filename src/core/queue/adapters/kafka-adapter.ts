@@ -17,7 +17,11 @@ import type {
   QueueRetentionOptions,
 } from '../types.js';
 import { JobRetention } from './retention.js';
-import { isPackageAvailable, resolveUserPackage } from '../../utilities/package-utils.js';
+import {
+  isPackageAvailable,
+  resolveUserPackage,
+  filePathToImportURL,
+} from '../../utilities/package-utils.js';
 import { randomUUID } from 'crypto';
 import { createFrameworkLogger } from '../../logger/index.js';
 import { decodeJobMessage } from './job-message.js';
@@ -102,7 +106,7 @@ export class KafkaAdapter extends QueueAdapter {
     try {
       // Load KafkaJS
       const kafkaPath = resolveUserPackage('kafkajs');
-      const kafkaModule = await import(kafkaPath);
+      const kafkaModule = await import(filePathToImportURL(kafkaPath));
       this.Kafka = kafkaModule.Kafka;
 
       // Create Kafka instance. `ssl` and `sasl` are kafkajs's own options and

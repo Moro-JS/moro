@@ -1,7 +1,7 @@
 // Database Drizzle ORM Adapter
 import { DatabaseAdapter, DatabaseTransaction } from '../../../types/database.js';
 import { createFrameworkLogger } from '../../logger/index.js';
-import { resolveUserPackage } from '../../utilities/package-utils.js';
+import { resolveUserPackage, filePathToImportURL } from '../../utilities/package-utils.js';
 import {
   quoteIdentifier as qi,
   quoteColumns,
@@ -14,7 +14,7 @@ let drizzleOrm: any = null;
 async function getDrizzleOrm() {
   if (!drizzleOrm) {
     const drizzlePath = resolveUserPackage('drizzle-orm');
-    const module = await import(drizzlePath);
+    const module = await import(filePathToImportURL(drizzlePath));
     drizzleOrm = module;
   }
   return drizzleOrm;

@@ -12,7 +12,7 @@
 
 import { randomBytes } from 'crypto';
 import { createFrameworkLogger } from '../logger/index.js';
-import { resolveUserPackage } from '../utilities/package-utils.js';
+import { resolveUserPackage, filePathToImportURL } from '../utilities/package-utils.js';
 import { escapeHtml } from '../docs/html-escape.js';
 import {
   applyAuthFeatures,
@@ -39,7 +39,7 @@ async function loadBetterAuth() {
 
   try {
     const betterAuthPath = resolveUserPackage('better-auth');
-    betterAuthModule = await import(betterAuthPath);
+    betterAuthModule = await import(filePathToImportURL(betterAuthPath));
     return betterAuthModule;
   } catch {
     throw new Error(
@@ -109,7 +109,9 @@ type SocialProviderFactory = (options: Record<string, any>) => unknown;
  */
 async function loadSocialProviders(): Promise<Record<string, SocialProviderFactory> | null> {
   try {
-    const loaded = await import(resolveUserPackage('better-auth/social-providers'));
+    const loaded = await import(
+      filePathToImportURL(resolveUserPackage('better-auth/social-providers'))
+    );
     const table = loaded.socialProviders ?? loaded.default?.socialProviders;
     if (table && typeof table === 'object' && Object.keys(table).length > 0) return table;
   } catch {

@@ -3,7 +3,11 @@
 
 import { BaseMailAdapter } from '../mail-adapter.js';
 import type { MailOptions, MailResult, SendGridConnection } from '../types.js';
-import { isPackageAvailable, resolveUserPackage } from '../../utilities/package-utils.js';
+import {
+  isPackageAvailable,
+  resolveUserPackage,
+  filePathToImportURL,
+} from '../../utilities/package-utils.js';
 import { createFrameworkLogger } from '../../logger/index.js';
 import type { Logger } from '../../../types/logger.js';
 
@@ -36,7 +40,7 @@ export class SendGridAdapter extends BaseMailAdapter {
     }
 
     const sendgridPath = resolveUserPackage('@sendgrid/mail');
-    const sgMail = await import(sendgridPath);
+    const sgMail = await import(filePathToImportURL(sendgridPath));
 
     sgMail.default.setApiKey(config.apiKey);
     this.client = sgMail.default;

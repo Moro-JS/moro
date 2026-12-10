@@ -1,6 +1,6 @@
 // Shared by the database adapters: loading the user's driver package, and
 // turning the adapters' TLS config into what the drivers hand to Node's TLS.
-import { resolveUserPackage } from '../../utilities/package-utils.js';
+import { resolveUserPackage, filePathToImportURL } from '../../utilities/package-utils.js';
 
 const MODULE_NOT_FOUND_CODES = new Set(['MODULE_NOT_FOUND', 'ERR_MODULE_NOT_FOUND']);
 
@@ -13,7 +13,7 @@ const MODULE_NOT_FOUND_CODES = new Set(['MODULE_NOT_FOUND', 'ERR_MODULE_NOT_FOUN
  */
 export async function importDriver(specifier: string, notInstalledMessage: string): Promise<any> {
   try {
-    return await import(resolveUserPackage(specifier));
+    return await import(filePathToImportURL(resolveUserPackage(specifier)));
   } catch (error) {
     const code = (error as { code?: unknown } | null)?.code;
     if (typeof code === 'string' && MODULE_NOT_FOUND_CODES.has(code)) {

@@ -1,7 +1,11 @@
 // AWS CloudFront CDN Adapter
 import { CDNAdapter } from '../../../../../../types/cdn.js';
 import { createFrameworkLogger } from '../../../../../logger/index.js';
-import { isPackageAvailable, resolveUserPackage } from '../../../../../utilities/package-utils.js';
+import {
+  isPackageAvailable,
+  resolveUserPackage,
+  filePathToImportURL,
+} from '../../../../../utilities/package-utils.js';
 import { warnIfPackageAffected } from '../../../../../utilities/package-notices.js';
 
 const logger = createFrameworkLogger('CloudFrontCDNAdapter');
@@ -23,7 +27,7 @@ interface CloudFrontCalls {
 
 // AWS SDK v3: one client, one command object per call
 async function loadSdkV3(options: CloudFrontCredentials): Promise<CloudFrontCalls> {
-  const loaded = await import(resolveUserPackage(SDK_V3));
+  const loaded = await import(filePathToImportURL(resolveUserPackage(SDK_V3)));
   const sdk = loaded.CloudFrontClient ? loaded : loaded.default;
   const { accessKeyId, secretAccessKey } = options;
   const client = new sdk.CloudFrontClient({
@@ -40,7 +44,7 @@ async function loadSdkV3(options: CloudFrontCredentials): Promise<CloudFrontCall
 // AWS SDK v2 (the `aws-sdk` package)
 async function loadSdkV2(options: CloudFrontCredentials): Promise<CloudFrontCalls> {
   const awsPath = resolveUserPackage(SDK_V2);
-  const AWS = await import(awsPath);
+  const AWS = await import(filePathToImportURL(awsPath));
   warnIfPackageAffected(SDK_V2, awsPath);
   AWS.default.config.update({
     accessKeyId: options.accessKeyId,

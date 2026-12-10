@@ -17,7 +17,11 @@ import type {
   QueueRetentionOptions,
 } from '../types.js';
 import { JobRetention } from './retention.js';
-import { isPackageAvailable, resolveUserPackage } from '../../utilities/package-utils.js';
+import {
+  isPackageAvailable,
+  resolveUserPackage,
+  filePathToImportURL,
+} from '../../utilities/package-utils.js';
 import { randomUUID } from 'crypto';
 import { createFrameworkLogger } from '../../logger/index.js';
 import { decodeJobMessage } from './job-message.js';
@@ -109,7 +113,7 @@ export class RabbitMQAdapter extends QueueAdapter {
     try {
       // Load amqplib
       const amqpPath = resolveUserPackage('amqplib');
-      this.amqp = await import(amqpPath);
+      this.amqp = await import(filePathToImportURL(amqpPath));
 
       // Create connection and channel (with error/close handlers attached)
       await this.establishConnection();

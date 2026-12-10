@@ -1,6 +1,6 @@
 // GraphQL.js Adapter - Default adapter using graphql-js
 import { createHash } from 'crypto';
-import { resolveUserPackage } from '../../utilities/package-utils.js';
+import { resolveUserPackage, filePathToImportURL } from '../../utilities/package-utils.js';
 import { createFrameworkLogger } from '../../logger/index.js';
 import type {
   GraphQLAdapter,
@@ -44,7 +44,7 @@ export class GraphQLJsAdapter implements GraphQLAdapter {
     try {
       // Dynamically load graphql from user's node_modules
       const graphqlPath = resolveUserPackage('graphql');
-      this.graphql = await import(graphqlPath);
+      this.graphql = await import(filePathToImportURL(graphqlPath));
 
       logger.info('GraphQL.js adapter loaded', 'Adapter');
 
@@ -262,7 +262,7 @@ export class GraphQLJsAdapter implements GraphQLAdapter {
   private async initializeJIT(_options: GraphQLOptions): Promise<void> {
     try {
       const jitPath = resolveUserPackage('graphql-jit');
-      const jitModule = await import(jitPath);
+      const jitModule = await import(filePathToImportURL(jitPath));
       this.jitCompiler = jitModule;
       this.jitEnabled = true;
       logger.info('GraphQL-JIT enabled for 5-10x performance boost', 'JIT');

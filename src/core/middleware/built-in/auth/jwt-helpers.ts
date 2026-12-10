@@ -5,7 +5,7 @@
  * in their custom authentication middleware.
  */
 
-import { resolveUserPackage } from '../../../utilities/package-utils.js';
+import { resolveUserPackage, filePathToImportURL } from '../../../utilities/package-utils.js';
 import { isPublicKeyPem, PUBLIC_KEY_NEEDS_ALGORITHMS } from '../../../utilities/public-key-pem.js';
 
 export interface JWTVerificationResult {
@@ -41,7 +41,7 @@ export async function safeVerifyJWT(
     // jsonwebtoken is CommonJS and builds its exports at runtime, so under ESM
     // `import()` yields `{ default: <the module> }` with no named `verify`.
     // A CommonJS build of this file gets the module itself.
-    const loaded = await import(jwtPath);
+    const loaded = await import(filePathToImportURL(jwtPath));
     jwt = loaded.default ?? loaded;
   } catch {
     return {

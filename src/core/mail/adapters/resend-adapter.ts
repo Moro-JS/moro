@@ -3,7 +3,11 @@
 
 import { BaseMailAdapter, displayNameNeedsQuoting, quoteDisplayName } from '../mail-adapter.js';
 import type { MailOptions, MailResult, ResendConnection } from '../types.js';
-import { isPackageAvailable, resolveUserPackage } from '../../utilities/package-utils.js';
+import {
+  isPackageAvailable,
+  resolveUserPackage,
+  filePathToImportURL,
+} from '../../utilities/package-utils.js';
 import { createFrameworkLogger } from '../../logger/index.js';
 import type { Logger } from '../../../types/logger.js';
 
@@ -34,7 +38,7 @@ export class ResendAdapter extends BaseMailAdapter {
     }
 
     const resendPath = resolveUserPackage('resend');
-    const { Resend } = await import(resendPath);
+    const { Resend } = await import(filePathToImportURL(resendPath));
 
     this.client = new Resend(config.apiKey);
 

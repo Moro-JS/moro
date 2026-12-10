@@ -17,11 +17,11 @@ import type {
 } from 'http2';
 import type { IncomingMessage, ServerResponse } from 'http';
 import type { Socket } from 'net';
-import { createRequire } from 'module';
 import { isMultipartMediaType } from './utils/body-type.js';
 import { ALLOWED_METHODS, NOT_IMPLEMENTED_BODY, unroutedStatus } from './utils/unrouted.js';
 import { promisify } from 'util';
 import { createFrameworkLogger } from '../logger/index.js';
+import { requireBuiltin } from '../utilities/builtin.js';
 import {
   HttpRequest,
   HttpResponse,
@@ -53,11 +53,6 @@ const NOT_IMPLEMENTED_BUFFER = Buffer.from(NOT_IMPLEMENTED_BODY);
 
 // What this server's res.json() can produce, in preference order.
 const HTTP2_JSON_ENCODINGS: Encoding[] = ['gzip', 'deflate'];
-
-// Builtins only, so the base is irrelevant; 'file:///' keeps this compiling
-// under the CJS transform Jest applies to the test suite (import.meta is a
-// syntax error there).
-const requireBuiltin = createRequire('file:///');
 
 let http2Mod: typeof import('http2') | undefined;
 function http2(): typeof import('http2') {

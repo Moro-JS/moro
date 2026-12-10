@@ -1,5 +1,5 @@
 // GraphQL Dynamic Loader - Lazy loads graphql package
-import { resolveUserPackage } from '../utilities/package-utils.js';
+import { resolveUserPackage, filePathToImportURL } from '../utilities/package-utils.js';
 
 let graphqlModule: any = null;
 
@@ -14,7 +14,7 @@ export async function loadGraphQL() {
 
   try {
     const graphqlPath = resolveUserPackage('graphql');
-    graphqlModule = await import(graphqlPath);
+    graphqlModule = await import(filePathToImportURL(graphqlPath));
     return graphqlModule;
   } catch {
     throw new Error(

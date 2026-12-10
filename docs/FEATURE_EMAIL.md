@@ -356,7 +356,7 @@ none. `templates.layouts` is not applied by any engine.
 
 - Use `isPackageAvailable('nodemailer')` before loading
 - Throw helpful error with install instructions if missing
-- Lazy load with `resolveUserPackage()` and **dynamic import** (`await import()`)
+- Lazy load with `resolveUserPackage()` and **dynamic import** (`await import()`), passing the path through `filePathToImportURL()` (on Windows `import()` takes a file URL, not a bare absolute path)
 - All imports must use `.js` extension (TypeScript → JavaScript)
 
 ```typescript
@@ -366,7 +366,7 @@ let Nodemailer: any = null;
 async function loadNodemailer() {
   if (!Nodemailer) {
     const mailerPath = resolveUserPackage('nodemailer');
-    Nodemailer = await import(mailerPath); // Dynamic ESM import
+    Nodemailer = await import(filePathToImportURL(mailerPath)); // Dynamic ESM import
   }
   return Nodemailer;
 }
@@ -707,14 +707,18 @@ describe('Email System', () => {
 // Static imports (types, interfaces)
 import type { MailOptions, MailAdapter } from './types.js';
 import { createFrameworkLogger } from '../logger/index.js';
-import { isPackageAvailable, resolveUserPackage } from '../utilities/package-utils.js';
+import {
+  isPackageAvailable,
+  resolveUserPackage,
+  filePathToImportURL,
+} from '../utilities/package-utils.js';
 
 // Dynamic imports (lazy loading adapters)
 const { NodemailerAdapter } = await import('./adapters/nodemailer-adapter.js');
 
 // User package resolution
 const nodemailerPath = resolveUserPackage('nodemailer');
-const nodemailer = await import(nodemailerPath);
+const nodemailer = await import(filePathToImportURL(nodemailerPath));
 ```
 
 ### Package.json

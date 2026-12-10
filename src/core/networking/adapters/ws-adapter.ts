@@ -2,7 +2,7 @@
 // Implements the WebSocket adapter interface using the 'ws' library
 
 import { randomUUID } from 'crypto';
-import { resolveUserPackage } from '../../utilities/package-utils.js';
+import { resolveUserPackage, filePathToImportURL } from '../../utilities/package-utils.js';
 import {
   WebSocketAdapter,
   WebSocketAdapterOptions,
@@ -79,7 +79,7 @@ export class WSAdapter implements WebSocketAdapter {
     try {
       // Dynamic import from user's context to find their installed ws library
       const wsPath = resolveUserPackage('ws');
-      mod = await import(wsPath);
+      mod = await import(filePathToImportURL(wsPath));
     } catch (error) {
       // Only a missing package is "not found"; anything else (a broken
       // install, a load-time error) keeps its own message.

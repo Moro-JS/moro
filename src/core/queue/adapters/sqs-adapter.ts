@@ -17,7 +17,11 @@ import type {
   QueueRetentionOptions,
 } from '../types.js';
 import { JobRetention } from './retention.js';
-import { isPackageAvailable, resolveUserPackage } from '../../utilities/package-utils.js';
+import {
+  isPackageAvailable,
+  resolveUserPackage,
+  filePathToImportURL,
+} from '../../utilities/package-utils.js';
 import { randomUUID } from 'crypto';
 import { createFrameworkLogger } from '../../logger/index.js';
 import { decodeJobMessage } from './job-message.js';
@@ -127,7 +131,7 @@ export class SQSAdapter extends QueueAdapter {
     try {
       // Load AWS SDK
       const sqsPath = resolveUserPackage('@aws-sdk/client-sqs');
-      const sqsModule = await import(sqsPath);
+      const sqsModule = await import(filePathToImportURL(sqsPath));
 
       this.SQSClient = sqsModule.SQSClient;
       this.SendMessageCommand = sqsModule.SendMessageCommand;

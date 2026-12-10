@@ -13,7 +13,12 @@ export {
 export type { ContainerRegisterOptions } from './container.js';
 export { CircuitBreaker } from './circuit-breaker.js';
 export { HookManager, HOOK_EVENTS } from './hooks.js';
-export { isPackageAvailable, resolveUserPackage, createUserRequire } from './package-utils.js';
+export {
+  isPackageAvailable,
+  resolveUserPackage,
+  createUserRequire,
+  filePathToImportURL,
+} from './package-utils.js';
 export { buildModuleBasePath } from './module-path.js';
 
 // Standardized Response Helpers (namespace object only to avoid polluting global exports)

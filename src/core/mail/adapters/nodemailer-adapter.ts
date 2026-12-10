@@ -3,7 +3,11 @@
 
 import { BaseMailAdapter } from '../mail-adapter.js';
 import type { MailOptions, MailResult, NodemailerConnection } from '../types.js';
-import { isPackageAvailable, resolveUserPackage } from '../../utilities/package-utils.js';
+import {
+  isPackageAvailable,
+  resolveUserPackage,
+  filePathToImportURL,
+} from '../../utilities/package-utils.js';
 import { createFrameworkLogger } from '../../logger/index.js';
 import type { Logger } from '../../../types/logger.js';
 
@@ -30,7 +34,7 @@ export class NodemailerAdapter extends BaseMailAdapter {
     }
 
     const nodemailerPath = resolveUserPackage('nodemailer');
-    const nodemailer = await import(nodemailerPath);
+    const nodemailer = await import(filePathToImportURL(nodemailerPath));
 
     this.transporter = nodemailer.default.createTransport(config);
 

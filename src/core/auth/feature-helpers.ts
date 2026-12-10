@@ -18,7 +18,7 @@
  * Auth has no equivalent for is named in a start-up warning.
  */
 
-import { resolveUserPackage } from '../utilities/package-utils.js';
+import { resolveUserPackage, filePathToImportURL } from '../utilities/package-utils.js';
 
 // ===== What the helpers return =====
 
@@ -190,7 +190,7 @@ type PluginFactory = (options?: Record<string, any>) => unknown;
 async function loadPluginFactory(source: PluginSource): Promise<PluginFactory> {
   for (const specifier of [source.module, 'better-auth/plugins']) {
     try {
-      const loaded = await import(resolveUserPackage(specifier));
+      const loaded = await import(filePathToImportURL(resolveUserPackage(specifier)));
       const factory = loaded[source.factory] ?? loaded.default?.[source.factory];
       if (typeof factory === 'function') return factory as PluginFactory;
     } catch {

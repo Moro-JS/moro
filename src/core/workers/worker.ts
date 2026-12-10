@@ -5,7 +5,11 @@ import { parentPort } from 'worker_threads';
 import * as crypto from 'crypto';
 import * as zlib from 'zlib';
 import { promisify } from 'util';
-import { resolveUserPackage, isPackageAvailable } from '../utilities/package-utils.js';
+import {
+  resolveUserPackage,
+  isPackageAvailable,
+  filePathToImportURL,
+} from '../utilities/package-utils.js';
 import { isPublicKeyPem, PUBLIC_KEY_NEEDS_ALGORITHMS } from '../utilities/public-key-pem.js';
 
 // isolated-vm, the V8 isolate that JSON transforms run in (required for them)
@@ -111,7 +115,7 @@ async function executeTask(task: WorkerTask): Promise<WorkerResult> {
 async function loadJWT(): Promise<any> {
   if (!jwt) {
     const jwtPath = resolveUserPackage('jsonwebtoken');
-    const loaded = await import(jwtPath);
+    const loaded = await import(filePathToImportURL(jwtPath));
     jwt = loaded.default ?? loaded;
   }
   return jwt;
@@ -369,7 +373,7 @@ async function handleHeavyComputation(data: any): Promise<any> {
 async function executeInIsolate(inputData: any, transformerCode: string): Promise<any> {
   if (!isolatedVM) {
     const ivmPath = resolveUserPackage('isolated-vm');
-    isolatedVM = await import(ivmPath);
+    isolatedVM = await import(filePathToImportURL(ivmPath));
     // Handle both default and named exports
     if (isolatedVM.default) {
       isolatedVM = isolatedVM.default;

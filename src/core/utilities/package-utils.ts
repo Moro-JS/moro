@@ -35,12 +35,14 @@ export function isPackageAvailable(packageName: string): boolean {
  * Uses ESM-compatible module resolution from the user's working directory
  *
  * @param packageName - The name of the package to resolve
- * @returns The resolved package path
+ * @returns The resolved package path. Pass it through filePathToImportURL()
+ * before handing it to import(): on Windows import() rejects a bare absolute
+ * path and takes a file URL only.
  * @throws Error if the package is not found
  *
  * @example
  * const socketIOPath = resolveUserPackage('socket.io');
- * const { Server } = await import(socketIOPath);
+ * const { Server } = await import(filePathToImportURL(socketIOPath));
  */
 export function resolveUserPackage(packageName: string): string {
   const userRequire = createRequire(join(process.cwd(), 'package.json'));

@@ -16,7 +16,7 @@
 // and commands go straight through again once it is back.
 import { CacheAdapter } from '../../../../../../types/cache.js';
 import { createFrameworkLogger } from '../../../../../logger/index.js';
-import { resolveUserPackage } from '../../../../../utilities/package-utils.js';
+import { resolveUserPackage, filePathToImportURL } from '../../../../../utilities/package-utils.js';
 import { redisClientFlavour } from '../../../../../utilities/redis-client.js';
 import { keyTag } from './log-key.js';
 
@@ -113,7 +113,7 @@ export class RedisCacheAdapter implements CacheAdapter {
       this.ownsClient = true;
       let redis: any;
       try {
-        redis = await import(resolveUserPackage('redis'));
+        redis = await import(filePathToImportURL(resolveUserPackage('redis')));
       } catch {
         throw new Error('Redis package not installed. Run: npm install redis');
       }

@@ -9,7 +9,7 @@
 // started before the app picks these spans and metrics up with no wiring.
 import { performance } from 'perf_hooks';
 import type { Attributes, Context, Histogram, Span, UpDownCounter } from '@opentelemetry/api';
-import { resolveUserPackage } from '../../../utilities/package-utils.js';
+import { resolveUserPackage, filePathToImportURL } from '../../../utilities/package-utils.js';
 import { selfRequire } from '../../../utilities/self-require.js';
 import { UnifiedRouter } from '../../../routing/unified-router.js';
 import { createQueryRedactor } from '../../../logger/query-redaction.js';
@@ -156,7 +156,7 @@ export function loadOpenTelemetryApi(): Promise<OpenTelemetryApi> {
     apiPromise = (async () => {
       const apiPath = resolveApiPath();
       if (apiPath === undefined) throw new Error(MISSING_API);
-      const mod = await import(apiPath);
+      const mod = await import(filePathToImportURL(apiPath));
       // CommonJS interop: named exports on the namespace, else on default
       const api = (mod && mod.trace ? mod : mod.default) as OpenTelemetryApi;
       loadedApi = api;

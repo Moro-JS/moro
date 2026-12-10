@@ -3,7 +3,11 @@
 
 import { BaseMailAdapter, quoteDisplayName } from '../mail-adapter.js';
 import type { MailOptions, MailResult, SESConnection } from '../types.js';
-import { isPackageAvailable, resolveUserPackage } from '../../utilities/package-utils.js';
+import {
+  isPackageAvailable,
+  resolveUserPackage,
+  filePathToImportURL,
+} from '../../utilities/package-utils.js';
 import { createFrameworkLogger } from '../../logger/index.js';
 import type { Logger } from '../../../types/logger.js';
 
@@ -35,7 +39,7 @@ export class SESAdapter extends BaseMailAdapter {
     }
 
     const sesPath = resolveUserPackage('@aws-sdk/client-ses');
-    const { SESClient } = await import(sesPath);
+    const { SESClient } = await import(filePathToImportURL(sesPath));
 
     const clientConfig: any = {
       region: config.region,
@@ -66,7 +70,7 @@ export class SESAdapter extends BaseMailAdapter {
 
     try {
       const sesPath = resolveUserPackage('@aws-sdk/client-ses');
-      const { SendEmailCommand } = await import(sesPath);
+      const { SendEmailCommand } = await import(filePathToImportURL(sesPath));
 
       const destination: any = {
         ToAddresses: this.formatAddressesArray(options.to),
@@ -152,7 +156,7 @@ export class SESAdapter extends BaseMailAdapter {
 
     try {
       const sesPath = resolveUserPackage('@aws-sdk/client-ses');
-      const { GetAccountSendingEnabledCommand } = await import(sesPath);
+      const { GetAccountSendingEnabledCommand } = await import(filePathToImportURL(sesPath));
 
       const command = new GetAccountSendingEnabledCommand({});
       await this.client.send(command);

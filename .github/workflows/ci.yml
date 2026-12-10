@@ -171,6 +171,40 @@ jobs:
           name: dist
           path: dist/
 
+  # Every other job runs on Linux, so nothing above can see a failure that only
+  # Windows has. This one builds the package there and runs it as an app would:
+  # imports the built output under real ESM, serves a request, and loads an
+  # optional package (validate-dist.mjs). The loader test then runs natively.
+  windows:
+    name: Windows (Node ${{ matrix.node-version }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 24]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build project
+        run: npm run build
+
+      - name: Validate dist
+        run: node scripts/validate-dist.mjs
+
+      - name: Run the built-in loader tests
+        run: npx jest tests/unit/core/builtin.test.ts
+
   security-audit:
     name: Security Audit
     runs-on: ubuntu-latest

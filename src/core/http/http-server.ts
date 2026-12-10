@@ -3,10 +3,10 @@ import type { IncomingMessage, ServerResponse, Server } from 'http';
 import { isMultipartMediaType } from './utils/body-type.js';
 import { ALLOWED_METHODS, NOT_IMPLEMENTED_BODY, unroutedStatus } from './utils/unrouted.js';
 import type { Server as HttpsServer } from 'https';
-import { createRequire } from 'module';
 import { promisify } from 'util';
 import { randomUUID } from 'crypto';
 import { createFrameworkLogger } from '../logger/index.js';
+import { requireBuiltin } from '../utilities/builtin.js';
 import { parseBufferedBody, payloadTooLarge, type BodyParseLimits } from './utils/body-parser.js';
 import { negotiateEncoding, type Encoding } from './utils/compression.js';
 import { absoluteTargetOf, hostnameOf } from './utils/hostname.js';
@@ -48,13 +48,11 @@ const NOT_IMPLEMENTED_BUFFER = Buffer.from(NOT_IMPLEMENTED_BODY);
 // time. This module is on every app's startup path, but plaintext HTTP apps
 // never touch https (~1.9 MB RSS, it drags in tls) and uncompressed responses
 // never touch zlib (~0.3 MB). Builtins are always synchronously requirable, so
-// the secure-server and compression paths stay fully synchronous.
-// Resolves Node builtins ONLY, so the base passed to createRequire is
-// irrelevant - 'file:///' is used instead of import.meta.url so this file still
-// compiles under the CJS transform Jest applies to the test suite.
-const requireBuiltin = createRequire('file:///');
+// the secure-server and compression paths stay fully synchronous. They load
+// through requireBuiltin (core/utilities/builtin.ts), which resolves Node
+// builtins and nothing else.
 
-// `node:http` is pulled through createRequire rather than `import`. In an ESM
+// `node:http` is pulled through requireBuiltin rather than `import`. In an ESM
 // package the two are NOT equivalent: building the ESM facade for node:http
 // drags in http2, tls, zlib and worker_threads and costs ~10.4 MB RSS, while
 // require('http') costs ~0.9 MB and pulls only net. Same objects, same

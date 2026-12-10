@@ -151,6 +151,7 @@ export {
   isPackageAvailable,
   resolveUserPackage,
   createUserRequire,
+  filePathToImportURL,
   // Standardized Response Helpers (namespace object only)
   response,
   ResponseBuilder,

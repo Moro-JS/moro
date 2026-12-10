@@ -1,7 +1,7 @@
 // Socket.IO WebSocket Adapter for Moro Framework
 // Implements the WebSocket adapter interface using Socket.IO
 
-import { resolveUserPackage } from '../../utilities/package-utils.js';
+import { resolveUserPackage, filePathToImportURL } from '../../utilities/package-utils.js';
 import {
   WebSocketAdapter,
   WebSocketAdapterOptions,
@@ -45,7 +45,7 @@ export class SocketIOAdapter implements WebSocketAdapter {
     try {
       // Dynamic import from user's context to find their installed socket.io
       const socketIOPath = resolveUserPackage('socket.io');
-      const { Server } = await import(socketIOPath);
+      const { Server } = await import(filePathToImportURL(socketIOPath));
 
       // No `cors` at all (the adapter used on its own; the framework always
       // passes an object): Socket.IO then sends no CORS headers, which keeps
