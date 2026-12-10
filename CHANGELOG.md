@@ -1,3 +1,34 @@
+## [1.9.5] - 2026-12-10
+
+### Added
+
+- **`filePathToImportURL(path)`** is exported from the package root. It turns an absolute path into the file URL `import()` needs on Windows and leaves relative paths, package names and URLs as they are. Use it on what `resolveUserPackage()` returns: `await import(filePathToImportURL(resolveUserPackage('ws')))`.
+
+### Changed
+
+- **The loader for Node's own modules loads nothing else.** Every name goes through the `node:` scheme, which is never looked up on disk, so no directory can supply the module and a name that is not a built-in throws `ERR_UNKNOWN_BUILTIN_MODULE`. The HTTP and HTTP/2 servers now share this one loader. The modules loaded and the memory they cost are the same as in 1.9.4.
+
+### Fixed
+
+- **`@morojs/moro` could not be imported on Windows**, in every release from 1.8.10 to 1.9.4. The loader the framework uses for Node's own modules was created from `file:///`, a URL Windows rejects because it carries no drive letter, so the import threw `ERR_INVALID_ARG_VALUE` before any of your code ran. On Windows the loader is now created from the path of the running Node binary. macOS and Linux keep the base they have always had.
+- **Optional packages failed to load on Windows.** `ws`, `socket.io`, `jsonwebtoken`, `redis`, `drizzle-orm` and the database drivers, `graphql` and `graphql-jit`, `@grpc/grpc-js`, `better-auth`, `nodemailer`, `resend`, `@sendgrid/mail`, the AWS SDK clients for SES, SQS and CloudFront, `bullmq`, `ioredis`, `kafkajs`, `amqplib`, `handlebars`, `ejs`, `isolated-vm` and `@opentelemetry/api` were handed to `import()` as a bare absolute path. Windows takes a file URL there and answers anything else with `ERR_UNSUPPORTED_ESM_URL_SCHEME`. Each is now imported by file URL. On macOS and Linux the same module instance loads as before.
+- fix: clarify BoringSSL update process in configuration reference
+
+### MoroJS 1.9.5
+
+- The framework can be imported on Windows again, and optional packages load there.
+
+### Docs
+
+- The examples for `resolveUserPackage()` pass the path through `filePathToImportURL()` before `import()` (`docs/FEATURE_EMAIL.md` and the function's own documentation).
+- How the bundled BoringSSL is updated (`docs/CONFIGURATION_REFERENCE.md`).
+
+### Upgrading
+
+- Nothing to change on macOS or Linux.
+- If you patched `createRequire('file:///')` in `node_modules/@morojs/moro` to start on Windows, remove the patch.
+- Your own code that calls `await import(resolveUserPackage(name))` fails on Windows for the same reason. Wrap the path in `filePathToImportURL()`.
+
 ## [1.9.4] - 2026-11-29
 
 ### Added
