@@ -155,8 +155,11 @@ describe('fuzz: query string parser', () => {
     const result = parseRawQueryString('__proto__[pwned]=1&__proto__=2&constructor=3');
     expect(({} as any).pwned).toBeUndefined();
     expect(Object.prototype).not.toHaveProperty('pwned');
-    // Null-prototype result: the key is data, not a setter.
-    expect(Object.getPrototypeOf(result)).toBeNull();
+    // The result inherits nothing: the key is data, not a setter, and what
+    // it inherits from is an empty object with no prototype of its own.
+    const proto = Object.getPrototypeOf(result);
+    expect(Object.getPrototypeOf(proto)).toBeNull();
+    expect(Reflect.ownKeys(proto)).toEqual([]);
   });
 
   it('terminates promptly on pathological input (no catastrophic backtracking)', () => {

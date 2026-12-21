@@ -18,6 +18,7 @@ import { ValidationCore, type ValidationConfig } from '../middleware/built-in/va
 import { requireAuth } from '../middleware/built-in/auth/helpers.js';
 import { ValidationSchema } from '../validation/schema-interface.js';
 import { MethodRadixRouter } from './radix-tree.js';
+import { startsLikeJson } from '../http/utils/body-sniff.js';
 import { useAppConfig } from '../config/config-manager.js';
 import { isStrictMiddlewareEnabled, strictRouteMiddleware } from './strict-middleware.js';
 import type { AppConfig } from '../../types/config.js';
@@ -244,12 +245,9 @@ type RegisteredRouteSchema = RouteSchema & { handler: RouteHandler };
 // The content-type res.send() implies for a body it was given no header for:
 // the same three cases MoroEngineServer's send() picks a template by, spelled
 // out here so an engine-answered reply carries the bytes send() would have.
-const STATIC_JSON_START = /^\s*[{[]/;
 function impliedContentType(body: StaticBody): string {
   if (typeof body !== 'string') return 'application/octet-stream';
-  return STATIC_JSON_START.test(body)
-    ? 'application/json; charset=utf-8'
-    : 'text/plain; charset=utf-8';
+  return startsLikeJson(body) ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8';
 }
 
 /**

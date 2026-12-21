@@ -76,6 +76,7 @@ import {
   type EngineStats,
 } from './utils/engine-stats.js';
 import { parseRawQueryString } from './utils/query-parser.js';
+import { startsLikeJson } from './utils/body-sniff.js';
 import { PathMatcher } from '../routing/path-matcher.js';
 import {
   ALLOWED_METHODS,
@@ -271,13 +272,6 @@ function useAbsoluteTarget(req: EngineRequest, target: string): void {
   req.path = absolute.path;
   req.headers.host = absolute.host;
 }
-
-// Content-Type sniff for send(): does the body start with '{' or '[' after
-// optional leading whitespace? Regex `\s` matches exactly the set trimStart()
-// strips, and the match stops at the first non-space character, so this costs
-// O(leading whitespace) and allocates nothing - trimStart() copied the entire
-// body just to read one character.
-const JSON_BODY_START = /^\s*[{[]/;
 
 /**
  * Prototype-based request object for the engine adapter.
@@ -1165,7 +1159,7 @@ export class EngineResponse extends LazyEventEmitter {
     if (rh === undefined || !('content-type' in rh)) {
       const kind =
         typeof data === 'string'
-          ? JSON_BODY_START.test(data)
+          ? startsLikeJson(data)
             ? TPL_JSON_UTF8
             : TPL_TEXT_UTF8
           : TPL_OCTET;

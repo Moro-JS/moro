@@ -71,9 +71,41 @@ describe('query-parser', () => {
     expect(parseRawQueryString('?&=&')).toEqual({ '': '' });
   });
 
-  it('returns an object without a prototype', () => {
-    expect(Object.getPrototypeOf(parseRawQueryString('a=1'))).toBeNull();
-    expect(Object.getPrototypeOf(parseRawQueryString(''))).toBeNull();
+  it('returns an object that inherits nothing', () => {
+    for (const result of [parseRawQueryString('a=1'), parseRawQueryString('')]) {
+      // What it inherits from is an empty object with no prototype of its own
+      // (as node:querystring's result does), so Object.prototype is nowhere
+      // in the chain and no name resolves that was not in the query string.
+      const proto = Object.getPrototypeOf(result);
+      expect(Object.getPrototypeOf(proto)).toBeNull();
+      expect(Reflect.ownKeys(proto)).toEqual([]);
+      expect('toString' in result).toBe(false);
+      expect('constructor' in result).toBe(false);
+      expect('hasOwnProperty' in result).toBe(false);
+      expect((result as Record<string, unknown>).__proto__).toBeUndefined();
+    }
+  });
+
+  it('keeps the names every object has as ordinary keys', () => {
+    const result = parseRawQueryString('constructor=c&toString=t&hasOwnProperty=h&__proto__=p');
+    expect(Object.keys(result)).toEqual(['constructor', 'toString', 'hasOwnProperty', '__proto__']);
+    expect(result.constructor).toBe('c');
+    expect(result.toString).toBe('t');
+    expect((result as Record<string, unknown>).__proto__).toBe('p');
+    // And a later parse starts clean: nothing was written anywhere shared.
+    expect(Object.keys(parseRawQueryString('a=1'))).toEqual(['a']);
+    expect((parseRawQueryString('a=1') as Record<string, unknown>).constructor).toBeUndefined();
+  });
+
+  it('holds many distinct keys, and the same keys in another order', () => {
+    const pairs: string[] = [];
+    for (let i = 0; i < 2000; i++) pairs.push(`k${i}=${i}`);
+    const result = parseRawQueryString(pairs.join('&'));
+    expect(Object.keys(result).length).toBe(2000);
+    expect(result.k0).toBe('0');
+    expect(result.k1999).toBe('1999');
+    expect(parseRawQueryString('b=2&a=1')).toEqual({ a: '1', b: '2' });
+    expect(Object.keys(parseRawQueryString('b=2&a=1'))).toEqual(['b', 'a']);
   });
 
   // The parser used to split on '&' and cut each pair at its first '='. What
