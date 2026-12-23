@@ -1,3 +1,34 @@
+## [1.9.6] - 2026-12-23
+
+### Added
+
+- **HTTP/3: `server.http3: true`**, or `http3` at the top level of `createApp()`, or `MORO_HTTP3=true`. It is served beside HTTP/1.1 and HTTP/2, on the UDP port with the same number as the HTTPS port. Routes, middleware and modules work as they do for any other request. Browsers find it through the `Alt-Svc` header on HTTPS responses. It is off by default and needs `server.ssl` with TLS 1.3 allowed, and `@morojs/engine` 1.4.0 or later with its bundled TLS library. If one of these is missing, the app runs without HTTP/3 and logs one warning that says why.
+- **`server.http3` also takes an object** for stream, window and header limits, congestion control, address validation, UDP buffer size and the `Alt-Svc` value. The defaults suit most servers.
+- **`app.engine.protocols` includes `'h3'`** when HTTP/3 is on.
+- feat: implement startsLikeJson function for JSON body detection and update related logic
+
+### Changed
+
+- **`req.query` is faster to build and read** on the native engine and in the serverless and edge runtime adapters. Parsing `a=1&b=2` and looping over both values went from 240 ns to 150 ns on Node.js 26. Keys, values and their order are the same.
+- **`res.send()` picks the content type of a string faster** on the native engine: about 6 ns where it was about 15 ns on Node.js 24. Every string gets the same `Content-Type` as before.
+- **With HTTP/3 on, shutdown waits for clients to receive the responses already given**, for up to three seconds and never past `server.shutdown.timeout`. Without HTTP/3, shutdown is unchanged.
+
+### MoroJS 1.9.6
+
+- HTTP/3 with one setting, and less CPU for query strings and `res.send()` on the native engine.
+
+### Docs
+
+- Setting up HTTP/3 and running it in production (`docs/HTTP_ENGINE_GUIDE.md`), and every `server.http3` option (`docs/CONFIGURATION_REFERENCE.md`).
+
+### Upgrading
+
+- Nothing to change for almost every app.
+- To use HTTP/3, run `npm update @morojs/engine` if your lockfile holds a version before 1.4.0, set `http3: true`, and open the port for UDP as well as TCP in your firewall, security group and container port mapping. Browsers need a certificate they trust; a self-signed one does not work for HTTP/3, even on `localhost`.
+- If nginx, a CDN or a load balancer ends TLS in front of your app, leave `http3` off. HTTP/3 is served there.
+- WebSockets do not run over HTTP/3. Browsers keep opening them over HTTP/1.1 on the same port.
+- `Object.getPrototypeOf(req.query)` is no longer `null` when the request has a query string; it is an empty object that has no prototype itself. Code that checks for a `null` prototype may need `{ ...req.query }`. `console.log(req.query)` now prints a `ParsedQuery` label; `JSON.stringify()` output is the same.
+
 ## [1.9.5] - 2026-12-10
 
 ### Added
