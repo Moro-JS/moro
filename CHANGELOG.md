@@ -2,13 +2,18 @@
 
 ### Added
 
-- **HTTP/3: `server.http3: true`**, or `http3` at the top level of `createApp()`, or `MORO_HTTP3=true`. It is served beside HTTP/1.1 and HTTP/2, on the UDP port with the same number as the HTTPS port. Routes, middleware and modules work as they do for any other request. Browsers find it through the `Alt-Svc` header on HTTPS responses. It is off by default and needs `server.ssl` with TLS 1.3 allowed, and `@morojs/engine` 1.4.0 or later with its bundled TLS library. If one of these is missing, the app runs without HTTP/3 and logs one warning that says why.
+- **HTTP/3: `server.http3: true`**, or `http3` at the top level of `createApp()`, or `MORO_HTTP3=true`. It is served beside HTTP/1.1 and HTTP/2, on the UDP port with the same number as the HTTPS port. Routes, middleware and modules work as they do for any other request. Browsers find it through the `Alt-Svc` header on HTTPS responses. It is off by default and needs `server.ssl` with TLS 1.3 allowed, and the native engine with its bundled TLS library. If one of these is missing, the app runs without HTTP/3 and logs one warning that says why.
 - **`server.http3` also takes an object** for stream, window and header limits, congestion control, address validation, UDP buffer size and the `Alt-Svc` value. The defaults suit most servers.
 - **`app.engine.protocols` includes `'h3'`** when HTTP/3 is on.
-- feat: implement startsLikeJson function for JSON body detection and update related logic
 
 ### Changed
 
+- **`@morojs/engine` is required at 1.4.0 or later** (it was 1.2.6).
+  - A busy server on Linux spends less CPU on each request: when sixteen or more connections have a request waiting at once, they are served in batches and their responses are sent together. In the engine's own benchmarks at full load, most workloads served 1% to 5% more requests a second than on engine 1.3.1, and small GETs behind a busy nginx 12% to 13% more. `MORO_ENGINE_TURN_BATCH=0` turns batching off.
+  - With several worker threads on Linux or macOS, a busy thread hands plain HTTP/1.1 connections to idle ones. This helps most behind a proxy that keeps a small pool of connections. One connection's requests may now be served by different threads, so do not rely on per-thread state following a connection. `MORO_ENGINE_HANDOFF=0` turns this off.
+  - Responses with text outside Latin-1, such as emoji, are encoded faster, and an overloaded server on Linux answers new connections, such as health checks, sooner.
+  - An unfinished HTTP/2 request counts against `server.limits.memoryBudget` with everything it holds, its headers included.
+  - See the engine notes for [1.2.7](https://github.com/Moro-JS/engine/releases/tag/v1.2.7), [1.3.1](https://github.com/Moro-JS/engine/releases/tag/v1.3.1) and [1.4.0](https://github.com/Moro-JS/engine/releases/tag/v1.4.0).
 - **`req.query` is faster to build and read** on the native engine and in the serverless and edge runtime adapters. Parsing `a=1&b=2` and looping over both values went from 240 ns to 150 ns on Node.js 26. Keys, values and their order are the same.
 - **`res.send()` picks the content type of a string faster** on the native engine: about 6 ns where it was about 15 ns on Node.js 24. Every string gets the same `Content-Type` as before.
 - **With HTTP/3 on, shutdown waits for clients to receive the responses already given**, for up to three seconds and never past `server.shutdown.timeout`. Without HTTP/3, shutdown is unchanged.
@@ -23,8 +28,8 @@
 
 ### Upgrading
 
-- Nothing to change for almost every app.
-- To use HTTP/3, run `npm update @morojs/engine` if your lockfile holds a version before 1.4.0, set `http3: true`, and open the port for UDP as well as TCP in your firewall, security group and container port mapping. Browsers need a certificate they trust; a self-signed one does not work for HTTP/3, even on `localhost`.
+- Nothing to change for almost every app. If your own `package.json` pins `@morojs/engine`, move it to 1.4.0 or later.
+- To use HTTP/3, set `http3: true` and open the port for UDP as well as TCP in your firewall, security group and container port mapping. Browsers need a certificate they trust; a self-signed one does not work for HTTP/3, even on `localhost`.
 - If nginx, a CDN or a load balancer ends TLS in front of your app, leave `http3` off. HTTP/3 is served there.
 - WebSockets do not run over HTTP/3. Browsers keep opening them over HTTP/1.1 on the same port.
 - `Object.getPrototypeOf(req.query)` is no longer `null` when the request has a query string; it is an empty object that has no prototype itself. Code that checks for a `null` prototype may need `{ ...req.query }`. `console.log(req.query)` now prints a `ParsedQuery` label; `JSON.stringify()` output is the same.
