@@ -32,6 +32,7 @@ import {
 import { DEFAULT_MAX_FORM_FIELDS, parseUrlEncodedBody } from './utils/body-parser.js';
 import { DEFAULT_IDLE_TIMEOUT_MS, type HttpRuntimeLimits } from './utils/size.js';
 import type { Http2ServerOptions } from './http2-server.js';
+import type { Http3Config } from '../../types/config.js';
 import {
   resolveCompressionSettings,
   compressBuffer,
@@ -2077,6 +2078,9 @@ export class MoroEngineServer {
   private _idleDefaultNoted = false;
   private _ssl?: Record<string, any>;
   private _http2Settings?: Http2ServerOptions;
+  private _http3?: true | Http3Config;
+  // It was handed to the engine
+  private _http3On = false;
   private multipartLimits?: MultipartLimits;
   // server.limits.form.maxFields: the fields one urlencoded body may have
   private maxFormFields = DEFAULT_MAX_FORM_FIELDS;
@@ -2136,6 +2140,8 @@ export class MoroEngineServer {
       limits?: HttpRuntimeLimits;
       /** HTTP/2 settings when serving ALPN h2 natively (engine caps.http2). */
       http2Settings?: Http2ServerOptions;
+      /** HTTP/3 beside the TLS listener (engine caps.http3). */
+      http3?: boolean | Http3Config;
       maxBodySize?: number;
       maxUploadSize?: number;
       /** Preloaded native engine module (from loadNativeEngine) - avoids a
@@ -2161,6 +2167,7 @@ export class MoroEngineServer {
     if (options.limits) this._limits = options.limits;
     if (options.ssl) this._ssl = options.ssl;
     if (options.http2Settings) this._http2Settings = options.http2Settings;
+    if (options.http3) this._http3 = options.http3;
     if (options.limits?.multipart) this.multipartLimits = options.limits.multipart;
     if (options.limits?.form?.maxFields !== undefined) {
       this.maxFormFields = options.limits.form.maxFields;
@@ -2606,6 +2613,12 @@ export class MoroEngineServer {
       serveOptions.http2 = {
         ...(this._http2Settings.settings ?? {}),
       };
+    }
+    // HTTP/3: only an engine that has it is given the option, and only with
+    // TLS (one without either refuses to start: it was asked for by name).
+    if (caps?.http3 && caps.tls && this._ssl && this._http3) {
+      serveOptions.http3 = this._http3;
+      this._http3On = true;
     }
     // websocket.compression: the engine negotiates permessage-deflate with a
     // client that offers it, at either upgrade (its own, or the one asked for
@@ -3715,10 +3728,30 @@ export class MoroEngineServer {
         this._engine.stopListening(this.serverId);
       }
 
+      const deadline =
+        Date.now() +
+        (typeof drainMs === 'number' && drainMs >= 0 ? drainMs : MoroEngineServer.CLOSE_DRAIN_MS);
+
       const finish = () => {
+        // The answers given over HTTP/3 are still on their way when the last
+        // request is done, and no kernel goes on sending them for a process
+        // that ends. The engine says when the clients have them: at once when
+        // there are none, a round trip later otherwise, and after three seconds
+        // when a client is gone. What is left of the drain window is theirs.
+        const waits = this._http3On && this._capabilities?.closeCallback === true;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let told = false;
+        const done = () => {
+          if (told) return;
+          told = true;
+          if (timer) clearTimeout(timer);
+          if (callback) callback();
+        };
         try {
-          this._engine.close(this.serverId);
+          if (waits) this._engine.close(this.serverId, done);
+          else this._engine.close(this.serverId);
         } catch (error) {
+          told = true;
           this.logger.error('Error closing server', 'Close', {
             error: error instanceof Error ? error.message : String(error),
           });
@@ -3728,12 +3761,10 @@ export class MoroEngineServer {
         this.inflight.clear();
         this._resetTemplates();
         this.logger.info('Moro engine HTTP server closed', 'Close');
-        if (callback) {
+        if (callback && !told) {
           // Give the event loop time to process the engine's socket teardown
           // before invoking the callback
-          setTimeout(() => {
-            callback();
-          }, 50);
+          timer = setTimeout(done, waits ? Math.max(50, deadline - Date.now()) : 50);
         }
       };
 
@@ -3741,9 +3772,6 @@ export class MoroEngineServer {
         finish();
         return;
       }
-      const deadline =
-        Date.now() +
-        (typeof drainMs === 'number' && drainMs >= 0 ? drainMs : MoroEngineServer.CLOSE_DRAIN_MS);
       const poll = setInterval(() => {
         if (this.inflight.size === 0 || Date.now() >= deadline) {
           clearInterval(poll);

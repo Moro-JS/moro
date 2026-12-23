@@ -85,6 +85,10 @@ export interface EngineCapabilities {
   tls: boolean;
   /** ALPN HTTP/2 via options.http2 (reserved). */
   http2: boolean;
+  /** HTTP/3 via options.http3 (engine >= 1.4.0), beside a TLS listener on the
+   *  UDP port of the same number. False on the engine binary that uses Node's
+   *  OpenSSL. */
+  http3: boolean;
   /** WebSocket permessage-deflate via options.wsDeflate. */
   wsDeflate: boolean;
   /** responseTimeoutMs / responseBackpressureLimit / maxUriSize are parsed. */
@@ -113,6 +117,9 @@ export interface EngineCapabilities {
    *  cleanup hook, so the engine may run inside worker threads that can be
    *  terminate()d (engine >= 1.1.6). Gates thread-based clustering. */
   workerThreads: boolean;
+  /** close(serverId, callback) says when everything of the server is gone
+   *  (engine >= 1.4.0). */
+  closeCallback: boolean;
   /** V8 fast API calls are installed on the hot entry points (informational). */
   fastCalls: boolean;
   /** Batched pipelined dispatch (onRequestBatch / getBatchBuffers / getPath). */
@@ -160,6 +167,7 @@ const CAP_KEYS = [
   'limits',
   'tls',
   'http2',
+  'http3',
   'wsDeflate',
   'responseLimits',
   'tlsPolicy',
@@ -169,6 +177,7 @@ const CAP_KEYS = [
   'responseTemplates',
   'asyncNotify',
   'workerThreads',
+  'closeCallback',
   'fastCalls',
   'callbackScope',
   'batchDispatch',

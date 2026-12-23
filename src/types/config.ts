@@ -256,6 +256,43 @@ export interface Http2SettingsConfig {
   maxHeaderSize?: number;
 }
 
+/**
+ * Options of `server.http3`. Each has a default that suits most servers, so
+ * `http3: true` is the usual setting.
+ */
+export interface Http3Config {
+  /** Requests a client may have open at once on one connection. Default: 256. */
+  maxConcurrentStreams?: number;
+  /** Bytes of one request's body a client may send ahead of their being read. Default: 1 MiB. */
+  initialWindowSize?: number;
+  /** The same for all requests of a connection together. Default: 8 MiB. */
+  connectionWindowSize?: number;
+  /** Largest header section of a request, in bytes. Default: limits.maxHeaderSize. */
+  maxHeaderListSize?: number;
+  /** Size of the header compression table a client may use, in bytes; 0 for none. Default: 4096. */
+  qpackMaxTableCapacity?: number;
+  /** Congestion control for what the server sends. Default: 'cubic'. */
+  congestionControl?: 'cubic' | 'reno' | 'bbr';
+  /**
+   * Handshakes of clients that have not shown that they can be reached at their
+   * address, from which on a new client has to show it first (a QUIC Retry: one
+   * more round trip for the client, and a flood from forged addresses costs the
+   * server nothing). 0 asks it of every client. Default: 256, and at most a
+   * quarter of maxConnections.
+   */
+  retryThreshold?: number;
+  /** UDP socket buffers asked of the system, in bytes each way (its own limit applies). Default: 4 MiB. */
+  socketBufferSize?: number;
+  /**
+   * The `Alt-Svc` header on HTTP/1.1 and HTTP/2 responses, which is how a
+   * browser finds out that there is an HTTP/3 server. `true` (the default)
+   * names the port the server listens on; give the header's value when clients
+   * reach it on another port (`'h3=":443"; ma=86400'` behind a port mapping);
+   * `false` leaves it to you.
+   */
+  altSvc?: boolean | string;
+}
+
 export interface ServerConfig {
   port: number;
   host: string;
@@ -292,6 +329,13 @@ export interface ServerConfig {
    *  it supports h2 (feature-detected), else by the Node http2 server. */
   http2?:
     boolean | { allowHTTP1?: boolean; maxSessionMemory?: number; settings?: Http2SettingsConfig };
+  /**
+   * HTTP/3 (over QUIC), beside HTTP/1.1 and HTTP/2: on the UDP port of the
+   * same number. Needs `ssl` and the native engine (@morojs/engine 1.4.0 or
+   * later with its bundled TLS library, which is the default); where that is
+   * not what runs, the app is served without it and says so once at start-up.
+   */
+  http3?: boolean | Http3Config;
   requestTracking: {
     enabled: boolean;
   };

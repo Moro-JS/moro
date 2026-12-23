@@ -392,6 +392,31 @@ describe('MoroEngineServer request bodies (fake engine)', () => {
       expect('http2' in notAsked.serveOptions).toBe(false);
     });
 
+    it('passes server.http3 to serve(), as it was given, when the engine can serve it over TLS', () => {
+      const H3 = { ...TYPED, tls: true, http3: true };
+      const ssl = { key: 'k', cert: 'c' };
+      for (const http3 of [true, {}, { altSvc: 'h3=":443"', maxConcurrentStreams: 50 }]) {
+        const engine = createFakeEngine({ capabilities: H3 });
+        createServer(engine, { http3, ssl }).listen(0);
+        expect(engine.serveOptions.http3).toEqual(http3);
+      }
+      // Not to an engine without it, not without TLS (serve() would throw),
+      // and not when it was not asked for.
+      for (const [capabilities, options] of [
+        [
+          { ...TYPED, tls: true },
+          { http3: true, ssl },
+        ],
+        [H3, { http3: true }],
+        [H3, { ssl }],
+        [H3, { http3: false, ssl }],
+      ] as const) {
+        const engine = createFakeEngine({ capabilities });
+        createServer(engine, options).listen(0);
+        expect('http3' in engine.serveOptions).toBe(false);
+      }
+    });
+
     it('res.push() reports "not pushed", as a client that turned push off does', async () => {
       const { seen } = await run(
         createFakeEngine({ capabilities: H2 }),
@@ -485,5 +510,58 @@ describe('MoroEngineServer request bodies (fake engine)', () => {
       expect(calls).toEqual(['getBodyType', 'getBody']);
       expect(seen.body.length).toBe(16);
     });
+  });
+});
+
+// The answers a server has given over HTTP/3 are still on their way when it is
+// closed, and it is the engine that sends them: a process that ended before it
+// said so would take them with it.
+describe('MoroEngineServer close() with HTTP/3', () => {
+  const ssl = { key: 'k', cert: 'c' };
+  const start = (capabilities: any, options: any = {}) => {
+    const engine = createFakeEngine({
+      capabilities: { ...BASE_CAPS, http3: true, ...capabilities },
+    });
+    const calls: any[] = [];
+    engine.close = (...args: any[]) => void calls.push(args);
+    const server = createServer(engine, { ssl, http3: true, ...options });
+    server.listen(8085, () => {});
+    return { calls, server };
+  };
+  const time = async (server: any, drainMs?: number) => {
+    const began = Date.now();
+    let times = 0;
+    await new Promise<void>(resolve => server.close(() => (times++, resolve()), drainMs));
+    const took = Date.now() - began;
+    await new Promise(resolve => setTimeout(resolve, 80));
+    expect(times).toBe(1);
+    return took;
+  };
+
+  it('waits for the engine to say that its clients have their answers', async () => {
+    const { calls, server } = start({ closeCallback: true });
+    setTimeout(() => calls[0][1](), 200);
+    const took = await time(server);
+    expect(calls).toEqual([[expect.any(Number), expect.any(Function)]]);
+    expect(took).toBeGreaterThanOrEqual(190);
+    expect(took).toBeLessThan(1000);
+  });
+
+  it('and no longer than the time it was given', async () => {
+    const { server } = start({ closeCallback: true });
+    const took = await time(server, 300);
+    expect(took).toBeGreaterThanOrEqual(290);
+    expect(took).toBeLessThan(1000);
+  });
+
+  it('not without HTTP/3, nor with an engine that does not say', async () => {
+    for (const { calls, server } of [
+      start({ closeCallback: true }, { http3: undefined }),
+      start({ closeCallback: false }),
+      start({}),
+    ]) {
+      expect(await time(server)).toBeLessThan(200);
+      expect(calls).toEqual([[expect.any(Number)]]);
+    }
   });
 });

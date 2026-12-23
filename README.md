@@ -141,6 +141,20 @@ the server takes cleartext HTTP/2 from clients that use prior knowledge.
 createApp({ server: { engine: 'moro', http2: true, ssl: { key, cert } } });
 ```
 
+#### HTTP/3
+
+`http3: true` serves HTTP/3 (over QUIC) beside HTTP/1.1 and HTTP/2, on the UDP
+port with the number of the HTTPS port. Handlers see no difference. HTTPS
+responses carry `Alt-Svc`, which is how browsers find it. It needs `server.ssl`
+and the native engine (`@morojs/engine` 1.4.0+); anywhere else the app is served
+without it and says so once at start-up. Open the port for UDP as well.
+
+```typescript
+createApp({ server: { http2: true, http3: true, ssl: { key, cert } } });
+```
+
+See [HTTP/3](./docs/HTTP_ENGINE_GUIDE.md#http3) for what it takes in production.
+
 #### Configurable limits (no arbitrary caps)
 
 Every limit is a documented default you can override; values flow through to

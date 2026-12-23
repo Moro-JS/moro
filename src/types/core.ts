@@ -42,6 +42,8 @@ export interface MoroOptions {
           enableConnectProtocol?: boolean;
         };
       };
+  /** HTTP/3 beside the HTTPS server; the same as `server.http3`. */
+  http3?: boolean | import('./config.js').Http3Config;
   https?: {
     key: string | Buffer;
     cert: string | Buffer;

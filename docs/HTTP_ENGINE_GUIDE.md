@@ -45,6 +45,7 @@ if (stats) {
 | ---------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | HTTP/1.1   | yes                            | keep-alive, pipelining, chunked bodies, limits and timeouts from `server.limits` / `server.timeouts`                                                 |
 | HTTP/2     | yes (`@morojs/engine` 1.1.19+) | `server.http2: true`; ALPN `h2` on TLS, prior knowledge on cleartext, HTTP/1.1 on the same port. See the [HTTP/2 Guide](./HTTP2_GUIDE.md)            |
+| HTTP/3     | yes (`@morojs/engine` 1.4.0+)  | `server.http3: true`, beside HTTPS on the UDP port of the same number. See [HTTP/3](#http3)                                                          |
 | TLS        | yes                            | `server.ssl`, one config for every backend. See the [Configuration Reference](./CONFIGURATION_REFERENCE.md)                                          |
 | WebSockets | yes                            | `app.websocket()`, once enabled with `websocket: { enabled: true }`; upgrades share the HTTP port. See [WebSocket Adapters](./WEBSOCKET-ADAPTERS.md) |
 | Clustering | yes                            | `performance.clustering`; worker threads in one process on macOS and Linux. Linux spreads connections over the workers; macOS sends them all to one  |
@@ -69,6 +70,45 @@ From `@morojs/engine` 1.1.20 the engine terminates TLS with a BoringSSL it bundl
 The engine applies these `server.ssl` keys: the certificate material (`key` / `cert` / `ca` or their file forms, `passphrase`; every certificate of a `ca` list is trusted), `minVersion`, `maxVersion`, `requestCert`, `rejectUnauthorized`, `ciphers`, `ecdhCurve`, `crl` (revocation lists for client certificates) and `ticketKeys` (session-ticket keys shared between workers and replicas). `ciphers` is read as Node.js reads it: names that start with `TLS_` choose the TLS 1.3 suites, the rest is the TLS 1.2 cipher list. The engine always prefers its own cipher order, which is what `honorCipherOrder: true` asks for, and it has no option for `sigalgs`: when `sigalgs` or `honorCipherOrder: false` is set, a start-up warning names it and the listener runs without it. Use `engine: 'node'` where one of those two is required; the Node.js HTTPS and HTTP/2 servers apply every `server.ssl` key.
 
 An app behind a proxy that terminates TLS (nginx, a load balancer) is not affected by any of this.
+
+## HTTP/3
+
+```typescript
+const app = await createApp({
+  server: {
+    http2: true,
+    http3: true,
+    ssl: { keyFile: './key.pem', certFile: './cert.pem' },
+  },
+});
+await app.listen(443);
+
+app.engine.protocols; // ['h3', 'h2', 'http/1.1']
+```
+
+HTTP/3 is served on the UDP port with the number of the HTTPS port. A request that comes over it is a request like any other to routes, middleware and modules. A browser asks over TCP first; the `Alt-Svc` header of that response tells it that there is HTTP/3, and it uses it from then on. What helps is its behaviour on networks that lose packets or change (a phone leaving the Wi-Fi keeps its connection); between servers in one data centre HTTP/2 costs less.
+
+What it takes in production:
+
+- **A certificate clients trust.** Browsers do not use HTTP/3 with a self-signed one, `localhost` included. To try it there: `curl --http3-only -k https://localhost:<port>/`.
+- **UDP open on the port**: in the firewall and the cloud's security group, in the container's port mapping (`-p 443:443/tcp -p 443:443/udp`), on the load balancer. Where UDP does not get through, clients stay on HTTP/2; nothing fails.
+- **Behind a port mapping**, tell clients the port they see: `http3: { altSvc: 'h3=":443"; ma=86400' }`.
+- **Behind nginx, a CDN or a load balancer that ends TLS**, HTTP/3 is theirs to serve. Leave it off in the app.
+- **UDP buffers on Linux.** The kernel gives a socket at most `net.core.rmem_max` and `net.core.wmem_max`, about 200 KB on most distributions. A busy server loses packets with that; allow the 4 MB the engine asks for:
+
+  ```sh
+  sysctl -w net.core.rmem_max=4194304 net.core.wmem_max=4194304
+  ```
+
+- **Node's OpenSSL.** HTTP/3 needs the TLS library the engine bundles. An app the engine runs on Node's OpenSSL (FIPS mode, `--openssl-config`, `server.ssl.library: 'openssl'`, see [TLS](#tls)) is served without it.
+
+Clustering works as for HTTPS: with worker threads (the default on macOS and Linux) connections are spread evenly over the workers, and a client that changes its network keeps its connection. With worker processes such a client has to connect again.
+
+`server.timeouts.request` holds for each request by itself; one that is not complete in time is answered `408`, and the connection goes on. `server.timeouts.idle` is announced to the client, and either side drops a connection on which nothing arrived for that long: a client that waits longer than this for a response is expected to keep the connection alive meanwhile, and browsers do. The settings are in the [Configuration Reference](./CONFIGURATION_REFERENCE.md#server-section).
+
+When the app stops, on a signal or in `app.close()`, HTTP/3 clients are told to send no more requests, and the answers they were given are delivered before it ends: for up to three seconds when a client has gone, and never past `server.shutdown.timeout`.
+
+WebSockets do not run over HTTP/3; browsers open them over HTTP/1.1, on the same port as before. Early data (0-RTT) is not accepted, because its requests can be replayed.
 
 ## Behind a proxy
 

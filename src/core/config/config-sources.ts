@@ -285,6 +285,13 @@ function loadEnvironmentConfig(): DeepPartial<AppConfig> {
       config.server!.http2 = v === 'true' || v === '1';
     }
   }
+  if (process.env.MORO_HTTP3) {
+    const v = process.env.MORO_HTTP3.trim().toLowerCase();
+    if (v === 'true' || v === '1' || v === 'false' || v === '0') {
+      if (!config.server) config.server = {} as any;
+      config.server!.http3 = v === 'true' || v === '1';
+    }
+  }
 
   if (process.env.MORO_SERVER_ENGINE) {
     // Normalize and whitelist like the other env enums (LOG_LEVEL etc.):
@@ -692,6 +699,10 @@ function normalizeCreateAppOptions(options: MoroOptions): DeepPartial<AppConfig>
   if ((options as any).http2 !== undefined && (options.server as any)?.http2 === undefined) {
     config.server = { ...(config.server as any), http2: (options as any).http2 } as any;
   }
+  // options.http3 likewise.
+  if (options.http3 !== undefined && (options.server as any)?.http3 === undefined) {
+    config.server = { ...(config.server as any), http3: options.http3 } as any;
+  }
   if (options.database) {
     config.database = { ...config.database, ...options.database } as any;
   }
@@ -1011,6 +1022,7 @@ const DIRECTLY_READ_OPTIONS: ReadonlyArray<readonly [option: string, section: st
   ['autoDiscover', 'modules.autoDiscovery'],
   ['validation', 'modules.validation'],
   ['http2', 'server.http2'],
+  ['http3', 'server.http3'],
   ['https', 'server.ssl'],
 ];
 

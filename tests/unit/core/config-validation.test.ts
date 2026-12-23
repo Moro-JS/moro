@@ -1102,6 +1102,68 @@ describe('Configuration System Validation', () => {
       expect((config.security.cors as any).orgin).toBeUndefined();
     });
 
+    it('takes server.http3 as a boolean or an object of settings, and http3 beside it', () => {
+      const warnings = captureWarnings();
+      const http3Of = (options: any) => loadConfigWithOptions(options).server.http3;
+
+      expect(http3Of({})).toBeUndefined();
+      expect(http3Of({ server: { http3: true } })).toBe(true);
+      expect(http3Of({ http3: true })).toBe(true);
+      // The section wins over the alias, as for http2.
+      expect(http3Of({ http3: true, server: { http3: false } })).toBe(false);
+      const settings = {
+        altSvc: 'h3=":443"; ma=86400',
+        congestionControl: 'bbr',
+        connectionWindowSize: 1 << 20,
+        initialWindowSize: 65536,
+        maxConcurrentStreams: 100,
+        maxHeaderListSize: 32768,
+        qpackMaxTableCapacity: 0,
+        retryThreshold: 0,
+        socketBufferSize: 1 << 20,
+      };
+      expect(http3Of({ server: { http3: settings } })).toEqual(settings);
+      expect(warnings(/Unknown configuration/)).toEqual([]);
+
+      for (const wrong of [
+        'yes',
+        1,
+        [],
+        null,
+        { congestionControl: 'vegas' },
+        { maxConcurrentStreams: 0 },
+        { initialWindowSize: 'big' },
+        { altSvc: 'h3=":443"\r\nset-cookie: a=b' },
+        { altSvc: '' },
+        { altSvc: 443 },
+      ]) {
+        expect(() => loadConfigWithOptions({ server: { http3: wrong } } as any)).toThrow(
+          ConfigValidationError
+        );
+      }
+    });
+
+    it('MORO_HTTP3 turns HTTP/3 on or off, and nothing else does', () => {
+      const before = process.env.MORO_HTTP3;
+      try {
+        for (const [value, expected] of [
+          ['true', true],
+          ['1', true],
+          [' TRUE ', true],
+          ['false', false],
+          ['0', false],
+          ['maybe', undefined],
+          ['', undefined],
+        ] as const) {
+          process.env.MORO_HTTP3 = value;
+          expect(loadConfigWithOptions({}).server.http3).toBe(expected);
+        }
+      } finally {
+        if (before === undefined) delete process.env.MORO_HTTP3;
+        else process.env.MORO_HTTP3 = before;
+      }
+    });
+
     it('does not call a key unknown when it lives in a free-form part of the configuration', () => {
       const warnings = captureWarnings();
 

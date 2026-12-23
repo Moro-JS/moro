@@ -197,6 +197,10 @@ function validateServerConfig(config: any, path: string) {
   if (config.http2 !== undefined) {
     result.http2 = validateHttp2Config(config.http2, `${path}.http2`);
   }
+  // Optional HTTP/3 (boolean or options object).
+  if (config.http3 !== undefined) {
+    result.http3 = validateHttp3Config(config.http3, `${path}.http3`);
+  }
 
   // Optional HTTP engine selection ('moro' | 'node'). 'uws' named the
   // uWebSockets.js engine, removed in 1.8.24: it is still accepted so that an
@@ -603,6 +607,55 @@ function validateHttp2Config(config: any, path: string) {
       }
     }
     result.settings = s;
+  }
+  return result;
+}
+
+function validateHttp3Config(config: any, path: string) {
+  if (typeof config === 'boolean') return config;
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) {
+    throw new ConfigValidationError(
+      path,
+      config,
+      'boolean|object',
+      'http3 must be a boolean or an options object'
+    );
+  }
+  const result: any = {};
+  for (const [key, min] of [
+    ['maxConcurrentStreams', 1],
+    ['initialWindowSize', 1],
+    ['connectionWindowSize', 1],
+    ['maxHeaderListSize', 1],
+    ['qpackMaxTableCapacity', 0],
+    ['retryThreshold', 0],
+    ['socketBufferSize', 1],
+  ] as const) {
+    if (config[key] !== undefined) {
+      result[key] = validateNumber(config[key], `${path}.${key}`, { min });
+    }
+  }
+  if (config.congestionControl !== undefined) {
+    result.congestionControl = validateEnum(
+      config.congestionControl,
+      ['cubic', 'reno', 'bbr'],
+      `${path}.congestionControl`
+    );
+  }
+  if (config.altSvc !== undefined) {
+    // It becomes the value of a response header as it is.
+    const usable =
+      typeof config.altSvc === 'boolean' ||
+      (typeof config.altSvc === 'string' && /^[\x20-\x7e]+$/.test(config.altSvc));
+    if (!usable) {
+      throw new ConfigValidationError(
+        `${path}.altSvc`,
+        config.altSvc,
+        'boolean|string',
+        'http3.altSvc must be true, false or the value of an Alt-Svc header'
+      );
+    }
+    result.altSvc = config.altSvc;
   }
   return result;
 }

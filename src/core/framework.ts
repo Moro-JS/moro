@@ -60,6 +60,7 @@ import { MoroEventBus } from './events/index.js';
 import { createFrameworkLogger, logger as globalLogger } from './logger/index.js';
 import { ModuleConfig, InternalRouteDefinition } from '../types/module.js';
 import { MoroOptions as CoreMoroOptions } from '../types/core.js';
+import type { Http3Config } from '../types/config.js';
 import {
   WebSocketAdapter,
   WebSocketAdapterOptions,
@@ -101,7 +102,7 @@ export interface ServerKind {
   /** Present when the native engine was requested but the Node server booted */
   fallbackReason?: string | undefined;
   /** Protocols the booted server can speak (observability for app.engine). */
-  protocols?: Array<'http/1.1' | 'h2'>;
+  protocols?: Array<'http/1.1' | 'h2' | 'h3'>;
   /** With TLS on the native engine: the library terminating it
    *  (@morojs/engine 1.1.20+; see server.ssl.library). */
   tls?: EngineTlsInfo;
@@ -236,6 +237,7 @@ export class Moro extends EventEmitter {
       ssl && sslIsComplete(ssl) ? sslForEngine(ssl) : undefined
     );
     const engineChoice = this.resolveEngineMode(options);
+    const http3 = this.resolveHttp3(engineChoice, ssl);
     const rt = this.buildRuntimeLimits();
     // The WebSocket settings, when WebSockets are enabled in config OR
     // options. Read here as well as for setupWebSockets() below: the engine
@@ -264,6 +266,7 @@ export class Moro extends EventEmitter {
           wsCompression: wantsWebSocketCompression(wsConfig),
           ...(caps ? { capabilities: caps } : {}),
           ...(engineChoice.h2 ? { http2Settings: this.resolveH2Settings(options) } : {}),
+          ...(http3 ? { http3 } : {}),
         });
         this.server = (this.httpServer as MoroEngineServer).getServer();
         this.usingEngine = true;
@@ -277,7 +280,11 @@ export class Moro extends EventEmitter {
           ...(engineChoice.engine.binaryOverride
             ? { engineBinary: engineChoice.engine.binaryOverride }
             : {}),
-          protocols: engineChoice.h2 && caps?.http2 ? ['h2', 'http/1.1'] : ['http/1.1'],
+          protocols: [
+            ...(http3 ? (['h3'] as const) : []),
+            ...(engineChoice.h2 && caps?.http2 ? (['h2'] as const) : []),
+            'http/1.1',
+          ],
           ...(engineTls ? { tls: engineTls } : {}),
         };
         if (ssl) {
@@ -1834,6 +1841,42 @@ export class Moro extends EventEmitter {
     }
 
     return { kind: 'engine', engine, requested: mode };
+  }
+
+  /**
+   * What server.http3 comes to on the server that is about to run: its value,
+   * or undefined. Only the native engine speaks HTTP/3, and only over TLS with
+   * the TLS library it carries. An app that asks for it anywhere else is
+   * served as it would be without the setting - a client that cannot use
+   * HTTP/3 uses HTTP/2 or HTTP/1.1, so nothing stops working - and is told why
+   * once.
+   */
+  private resolveHttp3(
+    choice: EngineChoice,
+    ssl: ReturnType<typeof normalizeSSLConfig>
+  ): true | Http3Config | undefined {
+    const wanted = this.config.server?.http3;
+    if (!wanted) return undefined;
+    let why: string | undefined;
+    if (!ssl || !sslIsComplete(ssl)) {
+      why = 'it needs server.ssl (a certificate and its key): there is no HTTP/3 without TLS';
+    } else if (choice.kind !== 'engine') {
+      why = "only the native engine (@morojs/engine, server.engine: 'moro') serves it";
+    } else if (choice.engine.capabilities?.http3 !== true) {
+      const tls = getEngineTlsInfo(choice.engine.module);
+      why =
+        tls?.library === 'openssl' && choice.engine.capabilities?.http3 === false
+          ? `the engine runs on Node's OpenSSL here (${tls.fallbackReason ?? tls.reason}), and QUIC needs its bundled TLS library`
+          : `@morojs/engine ${choice.engine.version ?? 'as installed'} does not have it: update to 1.4.0 or later`;
+    } else if (ssl.maxVersion === 'TLSv1.2') {
+      why = 'it needs TLS 1.3, which server.ssl.maxVersion rules out';
+    }
+    if (why === undefined) return wanted;
+    this.logger.warn(
+      `server.http3 is set, but this app is served without HTTP/3: ${why}`,
+      'ServerInit'
+    );
+    return undefined;
   }
 
   // Reasons the native engine should not back this app even when loadable:

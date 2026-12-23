@@ -111,6 +111,7 @@ Configure the HTTP server settings.
 | `timeouts`         | `object`           | see below     | Request and idle timeouts (ms)                                                  |
 | `limits`           | `object`           | see below     | Fine-grained size/count limits                                                  |
 | `http2`            | `bool\|obj`        | (off)         | ALPN h2 + http/1.1 (requires TLS)                                               |
+| `http3`            | `bool\|obj`        | (off)         | HTTP/3 on the UDP port of the same number (requires TLS and the native engine)  |
 
 **SSL/TLS** (`server.ssl`) — one config, both shapes, flows to every runtime:
 
@@ -640,6 +641,28 @@ maxHeaderListSize, ... } }`. `settings.enablePush` is accepted but never sent
 When `engine: 'moro'` and the engine build supports h2, it is served natively;
 otherwise Moro's dedicated HTTP/2 server is used.
 
+**HTTP/3** (`server.http3`, or `http3` beside it; `@morojs/engine` 1.4.0+):
+`true`, or an object of these. Each has a default that suits most servers.
+
+| Option                  | Default                | Meaning                                                                                                                                                                                                                                                                                      |
+| ----------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `altSvc`                | `true`                 | HTTPS responses (over HTTP/2 the first ones of a connection) carry `Alt-Svc: h3=":<port>"; ma=86400`, which is how a browser finds out about HTTP/3. A string is sent as the header's value: for clients that reach the server on another port (`'h3=":443"; ma=86400'`). `false`: no header |
+| `maxConcurrentStreams`  | `256`                  | Requests a client may have open at once on a connection                                                                                                                                                                                                                                      |
+| `initialWindowSize`     | `1048576`              | Bytes of a request's body a client may send ahead of their being read                                                                                                                                                                                                                        |
+| `connectionWindowSize`  | `8388608`              | The same for all requests of a connection together                                                                                                                                                                                                                                           |
+| `maxHeaderListSize`     | `limits.maxHeaderSize` | Largest header section of a request, in bytes                                                                                                                                                                                                                                                |
+| `qpackMaxTableCapacity` | `4096`                 | Header compression table a client may use, in bytes; `0` for none                                                                                                                                                                                                                            |
+| `congestionControl`     | `'cubic'`              | `'cubic'`, `'reno'` or `'bbr'`                                                                                                                                                                                                                                                               |
+| `retryThreshold`        | `256`                  | Handshakes on a thread, of clients that have not shown that they receive what is sent to their address, from which on a new client has to show it first (one more round trip for it); at most a quarter of `maxConnections`; `0` asks it of every client                                     |
+| `socketBufferSize`      | `4194304`              | UDP buffers asked of the system, in bytes each way; Linux gives at most `net.core.rmem_max` and `net.core.wmem_max`                                                                                                                                                                          |
+
+It needs `server.ssl` with TLS 1.3 allowed, and the native engine with the TLS
+library it bundles. An app that sets it where one of these is missing is served
+over HTTP/1.1 and HTTP/2 as if it had not, with one line in the start-up log
+that says which. `app.engine.protocols` contains `'h3'` when it is on. What it
+takes in production is in the
+[HTTP Engine Guide](./HTTP_ENGINE_GUIDE.md#http3).
+
 > **Migration:** `maxConnections` (1000→0) and `timeout` (30000→0) were
 > previously validated but **never applied to any server**. `maxConnections`
 > keeps its `0` default (unlimited), and an explicit value is applied. The
@@ -681,7 +704,7 @@ otherwise Moro's dedicated HTTP/2 server is used.
 - `MORO_MULTIPART_MAX_PARTS`, `MORO_MULTIPART_MAX_FILES`, `MORO_MULTIPART_MAX_FILE_SIZE`
 - `MORO_FORM_MAX_FIELDS`
 - `MORO_SSL_KEY_FILE`, `MORO_SSL_CERT_FILE`, `MORO_SSL_CA_FILE`, `MORO_SSL_PASSPHRASE`
-- `MORO_HTTP2`, `MORO_SERVER_ENGINE`
+- `MORO_HTTP2`, `MORO_HTTP3`, `MORO_SERVER_ENGINE`
 
 ## Service Discovery
 

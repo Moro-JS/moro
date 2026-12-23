@@ -15,6 +15,7 @@ import { basename, dirname, join } from 'path';
 import { createApp } from '../../../src/index.js';
 import { resetConfig } from '../../../src/core/config/index.js';
 import { logger } from '../../../src/core/logger/index.js';
+import { fixturePath } from '../../utils/tls-client.js';
 import {
   loadNativeEngine,
   resetNativeEngineLoaderForTesting,
@@ -24,6 +25,8 @@ const moroEngine = loadNativeEngine({ candidates: ['@morojs/engine'] });
 const moroLoadable = moroEngine !== null;
 // @morojs/engine 1.1.19 and later serve HTTP/2 themselves.
 const moroServesH2 = moroEngine?.capabilities?.http2 === true;
+// ...and 1.4.0 and later HTTP/3, on the binary with their own TLS library.
+const moroServesH3 = moroEngine?.capabilities?.http3 === true;
 const quiet = { logger: { level: 'fatal' as const } };
 
 // Every warning logged while `fn` ran, as one string. Entries are read from
@@ -282,5 +285,62 @@ describe('HTTP engine selection', () => {
     expect(nodeApp.engine.server).toBe('http2');
     // The Node.js HTTP/2 server answers HTTP/2 streams only
     expect(nodeApp.engine.protocols).toEqual(['h2']);
+  });
+
+  // An app that asks for HTTP/3 where it cannot be had is served as it would
+  // be without the setting, and is told why: a client that has no HTTP/3 uses
+  // HTTP/2 or HTTP/1.1.
+  describe('http3', () => {
+    const ssl = () => ({
+      keyFile: fixturePath('localhost.key'),
+      certFile: fixturePath('localhost.pem'),
+    });
+    const loud = { logger: { level: 'warn' as const } };
+
+    it('is served beside HTTP/1.1 (and HTTP/2) by an engine that has it, without a word', async () => {
+      const { result: app, output } = await captureLogs(() =>
+        createApp({ ...loud, server: { http3: true, ssl: ssl() } } as any)
+      );
+      if (moroServesH3) {
+        expect(app.engine.protocols).toEqual(['h3', 'http/1.1']);
+        expect(output).not.toContain('http3');
+        resetConfig();
+        const both = await createApp({
+          ...quiet,
+          http2: true,
+          http3: { maxConcurrentStreams: 10 },
+          server: { ssl: ssl() },
+        } as any);
+        expect(both.engine.protocols).toEqual(['h3', 'h2', 'http/1.1']);
+      } else {
+        expect(app.engine.protocols ?? []).not.toContain('h3');
+        expect(output).toMatch(/server\.http3 is set, but this app is served without HTTP\/3/);
+      }
+    });
+
+    it('is left out, with the reason, without TLS, without TLS 1.3 and on the Node.js server', async () => {
+      for (const [server, reason] of [
+        [{ http3: true }, /it needs server\.ssl/],
+        ...(moroServesH3
+          ? [[{ http3: true, ssl: { ...ssl(), maxVersion: 'TLSv1.2' } }, /it needs TLS 1\.3/]]
+          : []),
+        [{ http3: true, engine: 'node', ssl: ssl() }, /only the native engine/],
+      ] as Array<[any, RegExp]>) {
+        resetConfig();
+        const { result: app, output } = await captureLogs(() =>
+          createApp({ ...loud, server } as any)
+        );
+        expect(output).toMatch(reason);
+        expect(output.match(/server\.http3 is set/g)).toHaveLength(1);
+        expect(app.engine.protocols ?? []).not.toContain('h3');
+      }
+    });
+
+    it('says nothing when it is off', async () => {
+      const { output } = await captureLogs(() =>
+        createApp({ ...loud, server: { http3: false } } as any)
+      );
+      expect(output).not.toContain('http3');
+    });
   });
 });
