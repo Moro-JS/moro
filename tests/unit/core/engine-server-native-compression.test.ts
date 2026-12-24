@@ -51,7 +51,12 @@ async function run(
     return true;
   });
   const reqId = engine.simulate({ headers: { 'accept-encoding': 'gzip, br' }, ...simulate });
-  for (let i = 0; i < 200 && engine.requests.get(reqId).ops.length === 0; i++) await tick();
+  // By the clock, not by turns of the loop: a large body is encoded on another
+  // thread, which has to get a processor first.
+  const end = Date.now() + 10_000;
+  while (engine.requests.get(reqId).ops.length === 0 && Date.now() < end) {
+    await new Promise(resolve => setTimeout(resolve, 1));
+  }
   await tick();
   const ops = engine.requests.get(reqId).ops;
   expect(ops).toHaveLength(1);
