@@ -1,3 +1,33 @@
+## [1.9.7] - 2026-12-24
+
+### Added
+
+- **The native engine compresses replies itself when they ask for a fast level.** With `@morojs/engine` 1.4.1 or later, a reply that asks for gzip at level 1 to 3 or brotli at quality 1 to 3 is encoded by the engine's own compressor, on every path: `res.json()`, `res.send()` and returned values, with `performance.compression` or `middleware.compression()`. A 6.7 KB JSON reply takes 13 µs in brotli where Node's encoder takes 42, and is no larger. Bodies up to 64 KB qualify (or your `maxInlineBytes`), with no other encoder options set. The default level 6 is unchanged, and so are its replies. `native: false` keeps every reply on Node's encoders.
+- **`PostgreSQLAdapter` can run on the `postgres` package (version 4)** with `driver: 'postgres'`, or by itself when `pg` is not installed. Methods, result types, error fields, transactions and pool limits are the same on both. A 24-row read takes 25 µs of CPU time instead of 43, and 15 with `pipeline: true`, which sends queries down busy connections instead of waiting for a free one. `prepare` controls prepared statements; behind a connection pooler such as PgBouncer they are left out by themselves.
+
+### Changed
+
+- **WebSocket messages cost less on the native engine**, most of all when they come in faster than they are read. With `@morojs/engine` 1.4.1, echoing sixteen messages at a time takes 32% less CPU for each and serves 44% more of them a second; one at a time is as before. Handlers are called as they always were: once for each message, in order.
+- **Workers of a clustered app get twice the room for short-lived objects**: an 8 MB semi-space where they had 4, if the process has at least 256 MB of memory for each worker. Replies that make a lot of garbage, such as rendered pages and long lists, spent a good part of their CPU time in the garbage collector. In our benchmark an HTML page with 200 rows from a database takes 9% less CPU, and small replies cost what they did. A busy worker holds 5 to 20 MB more. If you set `--max-semi-space-size` yourself, yours counts, as before.
+- **`@morojs/engine` is required at 1.4.1 or later** (it was 1.4.0). Besides the above, on Node.js 20 and 22 it no longer sends invalid UTF-8 for text that was cut in the middle of an emoji, over TLS short WebSocket replies can no longer be lost in one rare case, and the macOS binaries are fully optimised again. See the [engine notes](https://github.com/Moro-JS/engine/releases/tag/v1.4.1).
+
+### Fixed
+
+- **A connection to PostgreSQL that was lost between two statements of a transaction ended the process** (on `pg`). The transaction now fails with the error.
+- **A `ROLLBACK` that failed hid the error that caused it.** `transaction()` now rejects with the first error, and the broken connection does not go back to the pool.
+- **`delete()` of the Drizzle adapter returned 0 on `postgres` and `mysql2`.** It returns the number of deleted rows.
+
+### Docs
+
+- Which compression level to run in production, with measurements (`docs/MIDDLEWARE_GUIDE.md`), and every option (`docs/CONFIGURATION_REFERENCE.md`).
+- What the memory of a clustered app goes to, and the setting for it (`docs/PERFORMANCE.md`).
+- Choosing the PostgreSQL driver (`docs/API.md`), and when it pays (`docs/PERFORMANCE.md`).
+
+### Upgrading
+
+- Nothing to change. Apps that have `pg` stay on it.
+- For compressed replies at the new speed, set `brotli: { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 3 } }` and `gzip: { level: 3 }` where you compress replies that are built per request.
+
 ## [1.9.6] - 2026-12-23
 
 ### Added
