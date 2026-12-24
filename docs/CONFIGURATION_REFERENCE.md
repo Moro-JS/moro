@@ -778,15 +778,18 @@ Connection settings for your application to read. The section is validated and r
 
 #### PostgreSQL Configuration
 
-| Property          | Type      | Default       | Description           |
-| ----------------- | --------- | ------------- | --------------------- |
-| `host`            | `string`  | `'localhost'` | PostgreSQL host       |
-| `port`            | `number`  | `5432`        | PostgreSQL port       |
-| `database`        | `string`  | -             | Database name         |
-| `user`            | `string`  | -             | Database user         |
-| `password`        | `string`  | -             | Database password     |
-| `connectionLimit` | `number`  | `10`          | Connection pool limit |
-| `ssl`             | `boolean` | -             | Connect over TLS      |
+| Property          | Type                 | Default       | Description                                                                                                                     |
+| ----------------- | -------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `host`            | `string`             | `'localhost'` | PostgreSQL host                                                                                                                 |
+| `port`            | `number`             | `5432`        | PostgreSQL port                                                                                                                 |
+| `database`        | `string`             | -             | Database name                                                                                                                   |
+| `user`            | `string`             | -             | Database user                                                                                                                   |
+| `password`        | `string`             | -             | Database password                                                                                                               |
+| `connectionLimit` | `number`             | `10`          | Connection pool limit                                                                                                           |
+| `ssl`             | `boolean`            | -             | Connect over TLS                                                                                                                |
+| `driver`          | `'pg' \| 'postgres'` | -             | Package the adapter runs on: `pg` if it is installed, else `postgres` ([choosing one](./API.md#choosing-the-postgresql-driver)) |
+| `pipeline`        | `boolean`            | `false`       | `postgres` only: send further queries down busy connections                                                                     |
+| `prepare`         | `boolean`            | -             | `postgres` only: prepared statements. Left out: used, unless a connection pooler is in between                                  |
 
 A `redis`, `mysql` or `postgresql` object may leave properties out: each missing one takes the default from its table, whether the section comes from a config file, `createApp()` or environment variables. A property that is present is validated as written, and an invalid value stops the app at startup with a `ConfigValidationError`. None of the three sections exists until you write it (or set `REDIS_URL` / `MYSQL_HOST`).
 
@@ -1584,13 +1587,19 @@ Configure performance optimizations.
 
 #### Compression
 
-| Property         | Type       | Default                     | Description                                                                                                                                 |
-| ---------------- | ---------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `enabled`        | `boolean`  | `false`                     | Enable response compression (opt-in)                                                                                                        |
-| `level`          | `number`   | `6`                         | Compression level (1-9); mapped onto brotli quality                                                                                         |
-| `threshold`      | `number`   | `1024`                      | Minimum bytes to compress                                                                                                                   |
-| `encodings`      | `string[]` | `['br', 'gzip', 'deflate']` | Server preference order among the encodings the client accepts                                                                              |
-| `maxInlineBytes` | `number`   | `16384`                     | Bodies up to this size compress on the calling thread with a Content-Length; larger ones on the threadpool, streamed. `0` = always the pool |
+| Property         | Type       | Default                     | Description                                                                                                                                                                                              |
+| ---------------- | ---------- | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`        | `boolean`  | `false`                     | Enable response compression (opt-in)                                                                                                                                                                     |
+| `level`          | `number`   | `6`                         | Compression level (1-9); mapped onto brotli quality                                                                                                                                                      |
+| `threshold`      | `number`   | `1024`                      | Minimum bytes to compress                                                                                                                                                                                |
+| `encodings`      | `string[]` | `['br', 'gzip', 'deflate']` | Server preference order among the encodings the client accepts                                                                                                                                           |
+| `maxInlineBytes` | `number`   | `16384`                     | Bodies up to this size compress on the calling thread with a Content-Length; larger ones on the threadpool, streamed. `0` = always the pool                                                              |
+| `gzip`           | `object`   | `undefined`                 | zlib options for gzip and deflate; a `level` here wins over the shared one                                                                                                                               |
+| `brotli`         | `object`   | `undefined`                 | Brotli options; a quality in its `params` wins over the shared level                                                                                                                                     |
+| `reuseEncoders`  | `boolean`  | `true`                      | Keep one encoder per setting and reset it between bodies                                                                                                                                                 |
+| `native`         | `boolean`  | `true`                      | Native engine 1.4.1 or later: replies up to 64 KB that ask for gzip up to level 3 or brotli up to quality 3 are compressed by the engine, in about a third of the time. `false` = always Node's encoders |
+
+Which level to run in production, with measurements: [Compression](./MIDDLEWARE_GUIDE.md#compression) in the Middleware Guide.
 
 #### Circuit Breaker
 

@@ -878,6 +878,15 @@ function validatePostgreSQLConfig(config: any, path: string) {
   if (config.ssl !== undefined) {
     result.ssl = validateBoolean(config.ssl, `${path}.ssl`);
   }
+  if (config.driver !== undefined) {
+    result.driver = validateEnum(config.driver, ['pg', 'postgres'] as const, `${path}.driver`);
+  }
+  if (config.prepare !== undefined) {
+    result.prepare = validateBoolean(config.prepare, `${path}.prepare`);
+  }
+  if (config.pipeline !== undefined) {
+    result.pipeline = validateBoolean(config.pipeline, `${path}.pipeline`);
+  }
 
   return result;
 }
@@ -1776,6 +1785,9 @@ function validateCompressionConfig(config: any, path: string) {
   }
   if (config.reuseEncoders !== undefined) {
     result.reuseEncoders = validateBoolean(config.reuseEncoders, `${path}.reuseEncoders`);
+  }
+  if (config.native !== undefined) {
+    result.native = validateBoolean(config.native, `${path}.native`);
   }
   return result;
 }

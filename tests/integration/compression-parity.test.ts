@@ -10,6 +10,7 @@ import { closeApp, createTestPort } from '../setup.js';
 import { describeEngine } from './engine-test-utils.js';
 import * as zlib from 'zlib';
 import * as http from 'http';
+import * as crypto from 'crypto';
 
 const testPort = () => createTestPort();
 const listen = (app: any, port: number) =>
@@ -119,5 +120,121 @@ describeEngine('Native engine response compression parity', () => {
     await listen(app, port);
     const res = await rawGet(port, '/big', 'gzip, br');
     expect(res.headers['content-encoding']).toBeUndefined();
+  });
+
+  // At the fast levels an engine of 1.4.1 or later compresses replies itself;
+  // an earlier one leaves them to Node. A client cannot tell.
+  describe('at a fast level', () => {
+    const rows = Array.from({ length: 60 }, (_, i) => ({
+      id: i,
+      name: `Müller ${i}`,
+      tags: ['a'],
+    }));
+    const html = `<ul>${rows.map(r => `<li class="row">${r.name}</li>`).join('')}</ul>`;
+
+    async function boot(port: number, compression: any = {}) {
+      app = await createApp({
+        logger: { level: 'fatal' },
+        server: { engine: 'moro' },
+        performance: { compression: { enabled: true, threshold: 1024, level: 1, ...compression } },
+      });
+      app.get('/json', () => ({ rows }));
+      app.get('/created', (_req: any, res: any) => res.status(201).json({ rows }));
+      app.get('/html', (_req: any, res: any) => {
+        res.setHeader('content-type', 'text/html; charset=utf-8');
+        res.setHeader('vary', 'Cookie');
+        res.send(html);
+      });
+      app.get('/noise', (_req: any, res: any) => {
+        res.setHeader('content-type', 'text/plain');
+        res.send(crypto.randomBytes(3000).toString('latin1'));
+      });
+      await listen(app, port);
+    }
+
+    const head = (port: number, path: string, accept: string) =>
+      new Promise<any>((resolve, reject) => {
+        http
+          .request(
+            {
+              method: 'HEAD',
+              port,
+              host: '127.0.0.1',
+              path,
+              headers: { 'accept-encoding': accept },
+            },
+            res => {
+              let bytes = 0;
+              res.on('data', c => (bytes += c.length));
+              res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, bytes }));
+            }
+          )
+          .on('error', reject)
+          .end();
+      });
+
+    it.each([
+      ['br, gzip', 'br'],
+      ['gzip', 'gzip'],
+    ])('accept-encoding %s: replies decode to what was sent', async (accept, encoding) => {
+      const port = testPort();
+      await boot(port, { encodings: ['br', 'gzip'] });
+      for (const native of [true, false]) {
+        if (!native) {
+          await closeApp(app);
+          resetConfig();
+          await boot(port, { encodings: ['br', 'gzip'], native: false });
+        }
+        // Several on the way: the compressor's buffers are the thread's.
+        const [json, created, page, ...more] = await Promise.all([
+          rawGet(port, '/json', accept),
+          rawGet(port, '/created', accept),
+          rawGet(port, '/html', accept),
+          ...Array.from({ length: 20 }, (_, i) =>
+            rawGet(port, i % 2 ? '/json' : '/html', i % 3 ? accept : 'identity')
+          ),
+        ]);
+        expect(json.status).toBe(200);
+        expect(created.status).toBe(201);
+        for (const res of [json, created, page]) {
+          expect(res.headers['content-encoding']).toBe(encoding);
+          expect(res.headers['content-length']).toBe(String(res.body.length));
+        }
+        expect(json.headers['content-type']).toMatch(/^application\/json/);
+        expect(json.headers['vary']).toBe('Accept-Encoding');
+        expect(page.headers['vary']).toBe('Cookie, Accept-Encoding');
+        expect(JSON.parse(decode(json.body, encoding).toString()).rows).toEqual(rows);
+        expect(JSON.parse(decode(created.body, encoding).toString()).rows).toEqual(rows);
+        expect(decode(page.body, encoding).toString()).toBe(html);
+        for (const res of more) {
+          const text = decode(res.body, res.headers['content-encoding']).toString();
+          if (text.startsWith('<')) expect(text).toBe(html);
+          else expect(JSON.parse(text).rows).toEqual(rows);
+        }
+      }
+    });
+
+    it('HEAD has the headers of the compressed reply and no body', async () => {
+      const port = testPort();
+      await boot(port, { encodings: ['br', 'gzip'] });
+      app.head('/json', (_req: any, res: any) => res.json({ rows }));
+      const get = await rawGet(port, '/json', 'br');
+      const res = await head(port, '/json', 'br');
+      expect(res.status).toBe(200);
+      expect(res.bytes).toBe(0);
+      expect(res.headers['content-encoding']).toBe('br');
+      expect(res.headers['content-length']).toBe(String(get.body.length));
+    });
+
+    it('text that does not become smaller arrives as it was', async () => {
+      const port = testPort();
+      await boot(port);
+      for (const accept of ['br', 'gzip']) {
+        const res = await rawGet(port, '/noise', accept);
+        expect(res.status).toBe(200);
+        const text = decode(res.body, res.headers['content-encoding']).toString();
+        expect(text.length).toBe(3000);
+      }
+    });
   });
 });

@@ -37,15 +37,6 @@ const os = () => requireBuiltin<typeof import('os')>('os');
 /** Key under workerData that marks a Moro cluster worker thread. */
 export const WORKER_DATA_KEY = 'moroCluster';
 
-/**
- * The process path pins each worker's V8 young generation with
- * `--max-semi-space-size=4` (A/B-benched 2026-08-01: throughput parity,
- * ~30 MB RSS per worker saved). Worker threads reject V8 flags in execArgv;
- * the equivalent knob is resourceLimits.maxYoungGenerationSizeMb, and V8
- * sizes the young generation at 3x the semi-space: 4 MB semi-space == 12 MB.
- */
-export const YOUNG_GEN_MB_FOR_SEMI_SPACE_4 = 12;
-
 export interface ThreadWorkerInfo {
   index: number;
   workers: number;
@@ -234,6 +225,30 @@ export function computeWorkerCount(
     count,
     detail: `Auto-calculated worker count: ${count} (CPU: ${cpuCount}, RAM: ${totalMemoryGB.toFixed(1)}GB, ${memoryPerWorkerGB}GB per worker)`,
   };
+}
+
+/** Less memory than this for each worker, and it gets the smaller semi-space. */
+const ROOMY_WORKER_BYTES = 256 * 1024 * 1024;
+
+/**
+ * The young generation of a cluster worker: MB for each of its semi-spaces.
+ *
+ * Left alone, V8 sizes it from the machine's memory (64 MB on a machine with
+ * 64 GB) and lets it grow under load, once for every worker. What it has to
+ * hold is what the requests in progress have made: with less room than that,
+ * live objects are copied from one semi-space to the other time and again,
+ * and then moved to the old generation, where getting rid of them costs more.
+ * Rendering a page from 200 database rows took 9% less CPU with 8 MB than with
+ * 4, and 2% less again with 16; small replies cost the same with any of them.
+ * A busy worker holds 5 to 20 MB more with 8 than with 4, so a process that is
+ * short of memory keeps to 4.
+ *
+ * Worker processes are given it as `--max-semi-space-size`. Threads reject V8
+ * flags and take `resourceLimits.maxYoungGenerationSizeMb`, which is all of the
+ * young generation: V8 makes it three semi-spaces.
+ */
+export function workerSemiSpaceMB(workers: number, memoryBytes = usableMemoryBytes()): number {
+  return memoryBytes / Math.max(1, workers) >= ROOMY_WORKER_BYTES ? 8 : 4;
 }
 
 /** Did the operator tune the young generation themselves? Then leave it alone. */

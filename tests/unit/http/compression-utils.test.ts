@@ -3,6 +3,7 @@ import * as zlib from 'zlib';
 import {
   compressBuffer,
   compressBufferSync,
+  enginePlanFor,
   negotiateEncoding,
   resolveCompressionSettings,
 } from '../../../src/core/http/utils/compression.js';
@@ -143,7 +144,66 @@ describe('compression utils', () => {
     expect(compressBufferSync(body, 'br', 1, loose).equals(q1)).toBe(true);
   });
 
+  describe('enginePlanFor: what is left to the engine', () => {
+    const { BROTLI_PARAM_QUALITY: Q, BROTLI_PARAM_SIZE_HINT, BROTLI_PARAM_LGWIN } = zlib.constants;
+    const plan = (compression: any) =>
+      enginePlanFor(resolveCompressionSettings({ compression: { enabled: true, ...compression } }));
+    const NONE = { gzip: 0, br: 0, maxBytes: 0 };
+
+    it('the fast levels, and not the default one', () => {
+      for (const level of [1, 2, 3]) expect(plan({ level }).gzip).toBe(1);
+      for (const level of [4, 5, 6, 9]) expect(plan({ level }).gzip).toBe(0);
+      expect(plan({}).gzip).toBe(0);
+      expect(plan({}).br).toBe(0);
+      // The shared level maps to a brotli quality: 1 to 1, 2 to 2, 3 to 4.
+      expect([1, 2, 3, 6].map(level => plan({ level }).br)).toEqual([2, 2, 0, 0]);
+    });
+
+    it('a level pinned for one encoding decides for that one', () => {
+      expect(plan({ level: 6, gzip: { level: 1 } })).toMatchObject({ gzip: 1, br: 0 });
+      expect(plan({ level: 1, gzip: { level: 6 } })).toMatchObject({ gzip: 0, br: 2 });
+      expect(plan({ level: 6, brotli: { params: { [Q]: 3 } } })).toMatchObject({ gzip: 0, br: 2 });
+      expect(plan({ level: 1, brotli: { params: { [Q]: 4 } } })).toMatchObject({ gzip: 1, br: 0 });
+      // Stored, and zlib's own default (6).
+      expect(plan({ gzip: { level: 0 } }).gzip).toBe(0);
+      expect(plan({ gzip: { level: -1 } }).gzip).toBe(0);
+    });
+
+    it('any other encoder option leaves that encoding to Node', () => {
+      expect(plan({ level: 1, gzip: { memLevel: 9 } })).toMatchObject({ gzip: 0, br: 2 });
+      expect(plan({ level: 1, gzip: { memLevel: undefined } }).gzip).toBe(1);
+      const window = { params: { [Q]: 1, [BROTLI_PARAM_LGWIN]: 10 } };
+      expect(plan({ level: 1, brotli: window })).toMatchObject({ gzip: 1, br: 0 });
+      expect(plan({ level: 1, brotli: { chunkSize: 1024 } }).br).toBe(0);
+      // A size hint is only that.
+      expect(plan({ brotli: { params: { [Q]: 1, [BROTLI_PARAM_SIZE_HINT]: 5000 } } }).br).toBe(2);
+    });
+
+    it('nothing when it is turned off, or bodies go to the pool, or nothing is compressed', () => {
+      expect(plan({ level: 1, native: false })).toEqual(NONE);
+      expect(plan({ level: 1, maxInlineBytes: 0 })).toEqual(NONE);
+      expect(plan({ level: 1, enabled: false })).toEqual(NONE);
+    });
+
+    it('bodies up to 64 KB, or up to the inline size the app set', () => {
+      expect(plan({ level: 1 }).maxBytes).toBe(65536);
+      expect(plan({ level: 1, maxInlineBytes: 4096 }).maxBytes).toBe(4096);
+      expect(plan({ level: 1, maxInlineBytes: 200000 }).maxBytes).toBe(200000);
+    });
+
+    it('is settled once for a settings object', () => {
+      const a = resolveCompressionSettings({ compression: { enabled: true, level: 1 } });
+      const b = resolveCompressionSettings({ compression: { enabled: true, level: 6 } });
+      const first = enginePlanFor(a);
+      expect(enginePlanFor(b)).not.toBe(first);
+      expect(enginePlanFor(a)).toBe(first);
+      expect(enginePlanFor(b).gzip).toBe(0);
+    });
+  });
+
   it('resolveCompressionSettings carries the encoder options through', () => {
+    expect(resolveCompressionSettings({ compression: { native: false } }).native).toBe(false);
+    expect(resolveCompressionSettings({ compression: {} }).native).toBeUndefined();
     const s = resolveCompressionSettings({
       compression: { enabled: true, gzip: { level: 2 }, reuseEncoders: false },
     });

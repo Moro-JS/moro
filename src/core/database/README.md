@@ -14,7 +14,7 @@ The MoroJS database module provides a pluggable adapter system for different dat
 
 #### PostgreSQL Adapter
 
-- **Package Required**: `pg` and `@types/pg`
+- **Package Required**: `pg` and `@types/pg`, or `postgres` (version 4)
 - **Usage**: Full PostgreSQL feature support
 - **Type**: `postgresql`, `postgres`, or `pg`
 
@@ -224,6 +224,7 @@ Choose and install the appropriate database package:
 # SQL Databases
 npm install mysql2                    # MySQL
 npm install pg @types/pg             # PostgreSQL
+npm install postgres                 # PostgreSQL, on the other driver
 npm install better-sqlite3           # SQLite
 
 # NoSQL Databases

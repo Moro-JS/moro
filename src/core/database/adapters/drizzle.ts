@@ -134,6 +134,18 @@ async function toExecutable(text: string, params?: any[]): Promise<any> {
   return sqlTag(strings, ...values);
 }
 
+/** How many rows a statement changed: Drizzle passes on what its driver returned. */
+function affectedRows(result: any): number {
+  return (
+    result.changes || // better-sqlite3
+    result.rowCount || // pg
+    result.count || // postgres.js
+    result.affectedRows || // PGlite
+    result[0]?.affectedRows || // mysql2, which returns [header, fields]
+    0
+  );
+}
+
 interface DrizzleConfig {
   database: any; // Drizzle database instance
   schema?: any; // Optional schema for additional type safety
@@ -306,9 +318,7 @@ export class DrizzleAdapter implements DatabaseAdapter {
 
           const result = await this.db.delete(this.schema[table]).where(whereClause);
 
-          return (
-            (result as any).changes || (result as any).rowCount || (result as any).affectedRows || 0
-          );
+          return affectedRows(result);
         } catch {
           // Fallback to raw SQL if drizzle-orm is not available
           const whereClause = buildWhereClause(Object.keys(where), qi, 'dollar');
@@ -503,9 +513,7 @@ class DrizzleTransaction implements DatabaseTransaction {
 
         const result = await this.tx.delete(this.schema[table]).where(whereClause);
 
-        return (
-          (result as any).changes || (result as any).rowCount || (result as any).affectedRows || 0
-        );
+        return affectedRows(result);
       } catch {
         // Fallback to raw SQL
         const whereClause = buildWhereClause(Object.keys(where), qi, 'dollar');

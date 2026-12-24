@@ -8,6 +8,8 @@
 // engine (templates) and its recorded ops compared; `omitFunctions` removes
 // exports so the adapter's flag-AND-function guard is testable.
 
+import * as zlib from 'zlib';
+
 export const METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS', 'OTHER'];
 
 /** Fold a flat [k1,v1,k2,v2,...] header array into { key: [values...] } */
@@ -105,6 +107,8 @@ export function createFakeEngine(options: FakeEngineOptions = {}) {
     globalThis.structuredClone(lent, { transfer: [lent] });
   };
   const bodyCalls: string[] = [];
+  // The encoding of every compressed reply asked for, sent or not.
+  const encodeCalls: number[] = [];
 
   // reqIds are safe no-ops after terminal/abort - the fake enforces that
   const live = (reqId: number) => {
@@ -281,6 +285,42 @@ export function createFakeEngine(options: FakeEngineOptions = {}) {
         viaTemplate: true,
       });
     },
+    // ---- 1.4.1: replies compressed by the engine (1 gzip, 2 br) ----
+    // Recorded as the 'respond' op with the bytes that go out; the
+    // engineEncoded flag says the engine made them. False, and nothing
+    // recorded, when they would not be fewer.
+    respondCompressed(
+      reqId: number,
+      status: number,
+      headersFlat: string[] | null,
+      body: any,
+      encoding: number
+    ) {
+      encodeCalls.push(encoding);
+      const r = live(reqId);
+      if (!r || (encoding !== 1 && encoding !== 2)) return false;
+      const plain = Buffer.from(body);
+      const packed = encoding === 1 ? zlib.gzipSync(plain) : zlib.brotliCompressSync(plain);
+      if (packed.length >= plain.length) return false;
+      r.ops.push({
+        type: 'respond',
+        status,
+        headersFlat: headersFlat ? headersFlat.slice() : null,
+        body: packed,
+        engineEncoded: true,
+      });
+      r.terminal = true;
+      takeBack(r);
+      advance(r);
+      return true;
+    },
+    respondPreparedCompressed(reqId: number, tplId: number, body: any, encoding: number) {
+      const t = templates.get(currentServerId)?.get(tplId);
+      if (!t) return false;
+      if (!engine.respondCompressed(reqId, t.status, t.headersFlat, body, encoding)) return false;
+      requests.get(reqId).ops.at(-1).viaTemplate = true;
+      return true;
+    },
     endWith(reqId: number, chunk: any) {
       const r = live(reqId);
       if (!r) return;
@@ -365,6 +405,7 @@ export function createFakeEngine(options: FakeEngineOptions = {}) {
     },
     /** Which body reads the adapter made, in order. */
     bodyCalls,
+    encodeCalls,
     simulate(options: any = {}) {
       const method = (options.method || 'GET').toUpperCase();
       let methodIdx = METHODS.indexOf(method);
@@ -506,5 +547,5 @@ export function createFakeEngine(options: FakeEngineOptions = {}) {
 /** Strip the fake's bookkeeping flags so two op lists can be compared for
  *  what reached the wire: type, status, headers, body/chunk. */
 export function wireOps(ops: any[]): any[] {
-  return ops.map(({ viaTemplate, viaEndWith, invalidTemplate, ...rest }) => rest);
+  return ops.map(({ viaTemplate, viaEndWith, invalidTemplate, engineEncoded, ...rest }) => rest);
 }

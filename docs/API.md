@@ -1795,7 +1795,10 @@ app.use(
 ```
 
 The same options go under `performance.compression` in the app config, where they apply to
-every response (`gzip`, `brotli` and `reuseEncoders` included). On the native engine the
+every response (`gzip`, `brotli`, `reuseEncoders` and `native` included). On the native engine
+replies that ask for a fast encoder - gzip up to level 3, brotli up to quality 3 - are compressed
+by the engine itself, in about a third of the time (engine 1.4.1 or later, bodies up to 64 KB;
+`native: false` turns it off, see the [Middleware Guide](./MIDDLEWARE_GUIDE.md#compression)). The
 middleware hands its settings to the response instead of wrapping `res.json`/`res.send`, so a
 route-level `compression()` costs one property write per request; a `filter` keeps the
 wrapping path.
@@ -2193,6 +2196,66 @@ const db = new PostgreSQLAdapter({
 app.database(db);
 ```
 
+##### Choosing the PostgreSQL driver
+
+The adapter runs on one of two packages:
+
+| Package                                               | Install                | Used                                                     |
+| ----------------------------------------------------- | ---------------------- | -------------------------------------------------------- |
+| [`pg`](https://node-postgres.com)                     | `npm install pg`       | By default, wherever it is installed                     |
+| [`postgres`](https://github.com/porsager/postgres), 4 | `npm install postgres` | With `driver: 'postgres'`, or when `pg` is not installed |
+
+Methods, JavaScript types of results, fields of server errors, transactions and pool limits are the
+same on both, so an application can change from one to the other with this option alone:
+
+```typescript
+const db = new PostgreSQLAdapter({
+  host: 'localhost',
+  user: 'postgres',
+  password: 'password',
+  database: 'myapp',
+  driver: 'postgres',
+  pipeline: true, // for many quick queries at once, see below
+});
+```
+
+`postgres` needs less CPU time in your application, above all for reads of many rows. This is the
+time for one query through the adapter (Node.js 26 on Linux, a pool of 8); what the server needs is
+the same:
+
+|                                    | `pg`  | `postgres` | `postgres` with `pipeline: true` |
+| ---------------------------------- | ----- | ---------- | -------------------------------- |
+| 24 rows, 32 queries going at once  | 43 µs | 25 µs      | 15 µs                            |
+| One row, 32 queries going at once  | 18 µs | 17 µs      | 7 µs                             |
+| One row, one query after the other | 31 µs | 28 µs      | 28 µs                            |
+
+Two options are for `postgres` only:
+
+- **`pipeline`** (default `false`). With `true`, when every connection of the pool is busy, further
+  queries are sent down the busy ones without waiting for the answers. That suits an API that makes
+  many quick queries; one of them may now and then have to wait behind a slow one. A transaction
+  should then not wait for queries that other code makes on the pool, because they may be behind one
+  that waits for a lock of the transaction. (Those its own callback makes are safe.) Behind
+  Supavisor, the pooler of Supabase, it needs version 2.10 or later.
+- **`prepare`**. Statements that come again are prepared on the server, unless there is a connection
+  pooler such as PgBouncer in between, which the adapter notices by itself. Set `true` if the pooler
+  can handle them: one in session mode, or PgBouncer with `max_prepared_statements`. `false` turns
+  them off.
+
+What is different on `postgres`:
+
+- `getPool()` returns the `sql` function of the package instead of a `Pool`. Either can be given to
+  Drizzle.
+- Parsers set with `pg.types.setTypeParser()` do not apply.
+- A `Buffer` can be the value of a `bytea`, text, JSON, `uuid` or `boolean` parameter. For one of an
+  enum, a domain or another type of your own, say what it is: `$1::text` or `$1::bytea`.
+- A lost connection is an error with the `code` `CONNECTION_CLOSED`, a query after `disconnect()`
+  one with `CONNECTION_ENDED`, and a server that does not answer within 30 seconds one with
+  `CONNECT_TIMEOUT` (`pg` waits for as long as the system does).
+- `disconnect()` also completes queries that are still waiting for a connection. On `pg` they are
+  never answered.
+- Notices of the server are in the log at level `debug`. On `pg` they are dropped.
+
 #### SQLite Adapter
 
 ```typescript
@@ -2233,8 +2296,8 @@ app.database(redis);
 
 #### Adapter Options and Behaviour
 
-- **Drivers.** Each adapter loads its driver from your project (`mysql2`, `pg`, `better-sqlite3`,
-  `mongodb`, `ioredis`). A driver that is not installed is reported as
+- **Drivers.** Each adapter loads its driver from your project (`mysql2`, `pg` or `postgres`,
+  `better-sqlite3`, `mongodb`, `ioredis`). A driver that is not installed is reported as
   `<name> package is required ...`; any other start-up failure is reported with the driver's own
   error.
 - **TLS.** `PostgreSQLAdapter` and `MySQLAdapter` take `ssl`: `true`, or an options object (`ca`,

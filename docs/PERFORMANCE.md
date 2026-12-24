@@ -358,6 +358,10 @@ app.get('/users').handler(async (req, res) => {
 });
 ```
 
+Compress replies that are built per request at a fast level: `brotli` at quality 3 and `gzip` at
+level 3. On the native engine that takes a sixth to an eighth of the CPU of the default level, for
+replies up to eight percent larger. See [Compression](./MIDDLEWARE_GUIDE.md#compression).
+
 ---
 
 ## Caching
@@ -542,6 +546,31 @@ const db = new MySQLAdapter({
   connectionLimit: 20, // pool size (default 10)
 });
 ```
+
+### PostgreSQL Driver
+
+An API in production that reads a lot from PostgreSQL spends much of its CPU time in the driver.
+`PostgreSQLAdapter` can run on the `postgres` package (`npm install postgres`) instead of `pg`, with
+the same methods and results. With `pipeline: true` it also sends queries down busy connections
+instead of waiting for a free one:
+
+```typescript
+import { PostgreSQLAdapter } from '@morojs/moro';
+
+const db = new PostgreSQLAdapter({
+  host: 'localhost',
+  user: 'app',
+  password: 'password',
+  database: 'myapp',
+  driver: 'postgres',
+  pipeline: true,
+});
+```
+
+A read of 24 rows takes 15 µs of CPU time like this against 43 µs on `pg`, and one of a single row 7
+against 18, with 32 queries going at once. For an application that makes one query after the other
+there is little to gain. The options, and what is different, are in
+[Choosing the PostgreSQL driver](./API.md#choosing-the-postgresql-driver).
 
 ### Query Optimization
 
@@ -746,12 +775,15 @@ objects (the JS heap is ~10 MB) and not Node built-ins: `node:cluster`,
 A Node process cannot get under Node's own floor, so a Bun-sized footprint is
 not on the table for any Node-hosted framework; on Linux the same server
 measured 77 MB against Bun's 551 MB under load (see the Benchmark repo).
-Two knobs an operator can set: `NODE_OPTIONS=--max-semi-space-size=4` trims
-~5 MB of young-generation slack under load at no throughput cost (Moro's own
-cluster workers already run with the equivalent `resourceLimits`), and
-`performance.clustering` with worker threads shares one process among all
-workers (504 MB for 24 workers on the reference box, against 1,146 MB as
-processes).
+Two settings change it. `performance.clustering` with worker threads shares one
+process among all workers (504 MB for 24 workers on the reference box, against
+1,146 MB as processes). And `NODE_OPTIONS=--max-semi-space-size=N` sets the room
+each worker has for short-lived objects, in MB. Moro gives a worker 8, or 4 where
+the process has less than 256 MB of memory for each worker; V8 alone would take
+it from the size of the machine (64 on one with 64 GB) and let every worker grow
+into it. A busy worker holds 5 to 20 MB more with 8 than with 4, and an app whose
+replies make a lot of garbage, such as pages rendered from a database, needs a
+tenth less CPU time. With 16 the same app gained another two percent.
 
 **Start-up memory is given back.** An isolate that has just loaded the
 framework and the application holds about as much free heap as live heap, and

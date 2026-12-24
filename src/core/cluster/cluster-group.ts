@@ -22,7 +22,6 @@ import {
   CLUSTER_CHANNEL,
   ThreadClusterPrimary,
   WORKER_ENV_KEY,
-  YOUNG_GEN_MB_FOR_SEMI_SPACE_4,
   isClusterMessage,
   isUserTunedYoungGen,
   nextRestartDelay,
@@ -31,6 +30,7 @@ import {
   type PrimaryToWorker,
   type RestartState,
   type WorkerToPrimary,
+  workerSemiSpaceMB,
 } from './thread-cluster.js';
 
 const nodeCluster = () => requireBuiltin<(typeof import('cluster'))['default']>('cluster');
@@ -297,10 +297,10 @@ class ClusterGroup {
     // did not choose a size.
     if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '64';
     // Same young-generation bound the process path applies through execArgv
-    // (see YOUNG_GEN_MB_FOR_SEMI_SPACE_4), unless the operator tuned GC.
+    // (see workerSemiSpaceMB), unless the operator tuned GC.
     const resourceLimits = isUserTunedYoungGen()
       ? undefined
-      : { maxYoungGenerationSizeMb: YOUNG_GEN_MB_FOR_SEMI_SPACE_4 };
+      : { maxYoungGenerationSizeMb: 3 * workerSemiSpaceMB(starter.workerCount) };
 
     starter.logger.info(
       `Clustering: ${starter.workerCount} worker threads (worker_threads + SO_REUSEPORT, ` +
@@ -368,22 +368,19 @@ class ClusterGroup {
     cluster.schedulingPolicy = cluster.SCHED_RR;
 
     // Workers inherit the primary's execArgv; additionally bound each
-    // worker's V8 young generation unless the user tuned it themselves.
-    // On big machines V8 sizes the nursery from total RAM and grows it
-    // under sustained load (~10-34 MB extra RSS per process, measured on a
-    // 64 GB box) - and in cluster mode that cost multiplies by the worker
-    // count. A/B-benched 2026-08-01: identical throughput at 4 MB semi-space
-    // in both the realistic profile (~92k vs ~90k req/s) and the pipelined
-    // x10 microbenchmark (~560k both ways), while sustained-load RSS drops
-    // ~30 MB per worker (115 -> 81 MB on the 25-route POST soak).
+    // worker's V8 young generation (see workerSemiSpaceMB) unless the user
+    // tuned it themselves.
     const userTunedGC = isUserTunedYoungGen();
+    const semiSpaceMB = workerSemiSpaceMB(size);
 
     // Set cluster settings for better performance
     cluster.setupMaster({
       exec: process.argv[1] || process.execPath,
       args: process.argv.slice(2),
       silent: false,
-      ...(userTunedGC ? {} : { execArgv: [...process.execArgv, '--max-semi-space-size=4'] }),
+      ...(userTunedGC
+        ? {}
+        : { execArgv: [...process.execArgv, `--max-semi-space-size=${semiSpaceMB}`] }),
     });
 
     // IPC Optimization: Reduce communication overhead between master and workers

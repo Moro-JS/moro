@@ -415,6 +415,7 @@ app.use(
     gzip: { level: 3 }, // zlib options for gzip/deflate; a level here wins over `level`
     brotli: { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 3 } }, // brotli options; a quality here wins
     reuseEncoders: true, // default; keep one gzip encoder per setting and reset it between bodies
+    native: true, // default; let the native engine encode what is asked for fast, see below
     filter: (req, res) => {
       // Custom filter
       if (req.headers['x-no-compression']) {
@@ -433,9 +434,44 @@ libuv threadpool costs, and it keeps the response a single write. A larger body 
 on the threadpool and streamed chunked, so a big export never holds the event loop. Set
 `maxInlineBytes: 0` to send every body through the pool.
 
-The default `encodings` order prefers brotli. For API-sized JSON, gzip compresses in about half
-the CPU for a body roughly a tenth larger, so a service measured on throughput may prefer
-`['gzip', 'br']`; brotli stays available to a client that accepts nothing else.
+The default `encodings` order prefers brotli. With Node's encoders gzip compresses API-sized
+JSON in less CPU than brotli, for a body roughly a tenth larger, so a service measured on
+throughput may prefer `['gzip', 'br']`; brotli stays available to a client that accepts nothing
+else.
+
+**Ask for a fast level when replies are built per request; the native engine then compresses them
+itself.** The engine (`@morojs/engine` 1.4.1 or later) has a compressor of its own for bodies of
+API size. It encodes every reply that asks for gzip at level 1 to 3 or brotli at quality 1 to 3,
+sets no other encoder option, and is no larger than 64 KB (or your `maxInlineBytes`, when you set
+one). For a server that builds its replies as they are asked for, this is the setting to run in
+production:
+
+```typescript
+app.use(
+  middleware.compression({
+    encodings: ['br', 'gzip'],
+    brotli: { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 3 } },
+    gzip: { level: 3 },
+  })
+);
+```
+
+Three hundred different JSON replies of 6.7 KB, compressed one after another on an M2 Ultra:
+
+|                                              | Reply size | CPU per reply |
+| -------------------------------------------- | ---------- | ------------- |
+| brotli, quality 3, by the engine             | 1,372 B    | 13 µs         |
+| brotli, quality 3, by Node                   | 1,407 B    | 42 µs         |
+| brotli at the default `level: 6` (quality 7) | 1,269 B    | 104 µs        |
+| gzip, level 3, by the engine                 | 1,424 B    | 11 µs         |
+| gzip, level 3, by Node                       | 1,532 B    | 37 µs         |
+| gzip at the default `level: 6`               | 1,391 B    | 64 µs         |
+
+HTML, text and program code come out as large as from Node at these levels, within two percent, in
+about half of the time. With the engine's encoder there is no reason to prefer gzip: brotli costs a
+little more and is a little smaller. The default level stays as it was, for apps that would rather send the last few
+percent less. On an older engine, on Node's own server and for larger bodies the same settings use
+Node's encoders; clients see no difference. `native: false` keeps every reply on Node's encoders.
 
 `level` is one knob for both encoders: the gzip level as given, and a brotli quality it is
 mapped onto (level 6 is quality 7). To pin either encoder exactly, pass its own options -

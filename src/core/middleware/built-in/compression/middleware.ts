@@ -45,6 +45,7 @@ export function createCompressionMiddleware(options: CompressionOptions = {}): M
           ...(options.gzip !== undefined ? { gzip: options.gzip } : {}),
           ...(options.brotli !== undefined ? { brotli: options.brotli } : {}),
           ...(options.reuseEncoders !== undefined ? { reuseEncoders: options.reuseEncoders } : {}),
+          ...(options.native !== undefined ? { native: options.native } : {}),
         },
       });
 

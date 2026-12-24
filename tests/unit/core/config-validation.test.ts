@@ -292,6 +292,31 @@ describe('Configuration System Validation', () => {
       });
     });
 
+    it('keeps the choice of the PostgreSQL driver and its options, and checks them', () => {
+      const postgresql = {
+        host: 'h',
+        port: 5433,
+        connectionLimit: 1,
+        driver: 'postgres' as const,
+        prepare: false,
+        pipeline: false,
+      };
+      expect(loadConfigWithOptions({ database: { postgresql } }).database.postgresql).toEqual(
+        postgresql
+      );
+      for (const [key, value] of [
+        ['driver', 'postgres.js'],
+        ['prepare', 'sometimes'],
+        ['pipeline', 'sometimes'],
+      ] as const) {
+        expect(() =>
+          loadConfigWithOptions({
+            database: { postgresql: { [key]: value } },
+          } as unknown as MoroOptions)
+        ).toThrow(`Configuration validation failed for 'database.postgresql.${key}'`);
+      }
+    });
+
     it('starts an app created with a partial section', async () => {
       const app = await createApp({
         logger: { level: 'error' },

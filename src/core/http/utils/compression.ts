@@ -56,6 +56,14 @@ export interface EncoderOptions {
    * Default true.
    */
   reuseEncoders?: boolean;
+  /**
+   * On the native engine (1.4.1 or later), let the engine's own compressor
+   * encode a reply that is asked for fast rather than small: gzip up to
+   * level 3 and brotli up to quality 3, with no other encoder options set.
+   * It takes about a third of their time and the replies are about as long.
+   * `false` keeps every reply on Node's encoders. Default true.
+   */
+  native?: boolean;
 }
 
 export interface CompressionSettings extends EncoderOptions {
@@ -92,6 +100,7 @@ export function resolveCompressionSettings(config?: {
     gzip?: ZlibOptions;
     brotli?: BrotliOptions;
     reuseEncoders?: boolean;
+    native?: boolean;
   };
   minimal?: boolean;
 }): CompressionSettings {
@@ -107,6 +116,7 @@ export function resolveCompressionSettings(config?: {
     ...(c?.gzip !== undefined ? { gzip: c.gzip } : {}),
     ...(c?.brotli !== undefined ? { brotli: c.brotli } : {}),
     ...(c?.reuseEncoders !== undefined ? { reuseEncoders: c.reuseEncoders } : {}),
+    ...(c?.native !== undefined ? { native: c.native } : {}),
   };
 }
 
@@ -118,6 +128,73 @@ export function resolveCompressionSettings(config?: {
  */
 export function shouldInline(bytes: number, settings: { maxInlineBytes: number }): boolean {
   return settings.maxInlineBytes > 0 && bytes <= settings.maxInlineBytes;
+}
+
+/** The engine's compressor's numbers for the encodings it has; 0 is none. */
+export type EngineEncoding = 0 | 1 | 2;
+
+/** What a settings object leaves to the engine's own compressor. */
+export interface EnginePlan {
+  gzip: EngineEncoding;
+  br: EngineEncoding;
+  /** Longer bodies go the way they went before. */
+  maxBytes: number;
+}
+
+/**
+ * The engine takes some 2 us per KB, so a body of this size holds the thread
+ * for no longer than one of DEFAULT_MAX_INLINE_BYTES does at the default
+ * level. For apps that did not say what they want.
+ */
+const ENGINE_MAX_BYTES = 64 * 1024;
+/** Above these the encoders of Node make smaller replies than the engine. */
+const ENGINE_MAX_GZIP_LEVEL = 3;
+const ENGINE_MAX_BROTLI_QUALITY = 3;
+
+const NO_ENGINE: EnginePlan = { gzip: 0, br: 0, maxBytes: 0 };
+const enginePlans = new WeakMap<CompressionSettings, EnginePlan>();
+let lastSettings: CompressionSettings | undefined;
+let lastPlan: EnginePlan = NO_ENGINE;
+
+/**
+ * Which replies the engine's own compressor may encode under these settings:
+ * those that ask for no more than it gives. An option that it knows nothing
+ * of (a window, a strategy, a dictionary, the text mode) is a reason to leave
+ * the encoding to Node. Settled once per settings object.
+ */
+export function enginePlanFor(s: CompressionSettings): EnginePlan {
+  if (s === lastSettings) return lastPlan;
+  let plan = enginePlans.get(s);
+  if (plan === undefined) {
+    plan = makeEnginePlan(s);
+    enginePlans.set(s, plan);
+  }
+  lastSettings = s;
+  lastPlan = plan;
+  return plan;
+}
+
+function makeEnginePlan(s: CompressionSettings): EnginePlan {
+  if (!s.enabled || s.native === false || s.maxInlineBytes <= 0) return NO_ENGINE;
+  const onlyHas = (options: object | undefined, known: string[]): boolean =>
+    options === undefined ||
+    Object.entries(options).every(([key, value]) => value === undefined || known.includes(key));
+  const c = z().constants;
+  const params = s.brotli?.params ?? {};
+  const quality = params[c.BROTLI_PARAM_QUALITY] ?? brotliQuality(s.level);
+  const gzipLevel = s.gzip?.level ?? s.level;
+  return {
+    // Level 0 means stored and -1 zlib's own default, which is 6.
+    gzip:
+      onlyHas(s.gzip, ['level']) && gzipLevel >= 1 && gzipLevel <= ENGINE_MAX_GZIP_LEVEL ? 1 : 0,
+    br:
+      onlyHas(s.brotli, ['params']) &&
+      onlyHas(params, [String(c.BROTLI_PARAM_QUALITY), String(c.BROTLI_PARAM_SIZE_HINT)]) &&
+      Number(quality) <= ENGINE_MAX_BROTLI_QUALITY
+        ? 2
+        : 0,
+    maxBytes: s.maxInlineBytes === DEFAULT_MAX_INLINE_BYTES ? ENGINE_MAX_BYTES : s.maxInlineBytes,
+  };
 }
 
 /**

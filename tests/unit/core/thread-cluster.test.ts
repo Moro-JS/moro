@@ -22,7 +22,7 @@ import {
   resolveClusterTransport,
   threadWorkerInfo,
   WORKER_DATA_KEY,
-  YOUNG_GEN_MB_FOR_SEMI_SPACE_4,
+  workerSemiSpaceMB,
 } from '../../../src/core/cluster/thread-cluster.js';
 
 const logger = { info() {}, warn() {}, error() {}, debug() {} };
@@ -104,7 +104,7 @@ function primaryWith(opts: any = {}) {
     argv: ['--flag'],
     workerCount: 2,
     logger,
-    resourceLimits: { maxYoungGenerationSizeMb: YOUNG_GEN_MB_FOR_SEMI_SPACE_4 },
+    resourceLimits: { maxYoungGenerationSizeMb: 24 },
     spawn: (entry, options) => {
       if (opts.spawnThrows) throw new Error('spawn failed');
       const w = new FakeWorker(entry, options);
@@ -249,6 +249,22 @@ describe('thread-cluster', () => {
     });
   });
 
+  describe('workerSemiSpaceMB', () => {
+    const MB = 1024 * 1024;
+    it('8 MB where there is memory for it, 4 where a worker has less than 256 MB', () => {
+      expect(workerSemiSpaceMB(4, 64 * 1024 * MB)).toBe(8);
+      expect(workerSemiSpaceMB(4, 1024 * MB)).toBe(8);
+      expect(workerSemiSpaceMB(4, 1023 * MB)).toBe(4);
+      expect(workerSemiSpaceMB(1, 200 * MB)).toBe(4);
+      expect(workerSemiSpaceMB(0, 512 * MB)).toBe(8);
+    });
+
+    it('asks for the memory the process may use', () => {
+      expect([4, 8]).toContain(workerSemiSpaceMB(1));
+      expect(workerSemiSpaceMB(1e6)).toBe(4);
+    });
+  });
+
   describe('isUserTunedYoungGen', () => {
     it('detects the flag in execArgv or NODE_OPTIONS', () => {
       expect(isUserTunedYoungGen(['--max-semi-space-size=8'], undefined)).toBe(true);
@@ -301,7 +317,7 @@ describe('thread-cluster', () => {
         [WORKER_DATA_KEY]: { index: 0, workers: 2 },
       });
       expect(spawned[1].options.workerData[WORKER_DATA_KEY].index).toBe(1);
-      expect(spawned[0].options.resourceLimits).toEqual({ maxYoungGenerationSizeMb: 12 });
+      expect(spawned[0].options.resourceLimits).toEqual({ maxYoungGenerationSizeMb: 24 });
       expect(spawned[0].options.argv).toEqual(['--flag']);
       expect(spawned[0].options.execArgv).toBeUndefined();
       expect(spawned[0].options.env).toBeUndefined();

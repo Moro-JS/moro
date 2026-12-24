@@ -449,6 +449,10 @@ export class Moro extends EventEmitter {
   private runtimeType!: RuntimeType;
   // Middleware system
   private middlewareManager!: MiddlewareManager;
+  // Whether anything listens to 'websocket:event' and 'websocket:response'.
+  // Both are asked for every WebSocket frame, so the answer is kept until a
+  // listener is added or removed (see the end of this file).
+  private webSocketTaps: { event: boolean; response: boolean } | undefined = undefined;
   // Queued WebSocket registrations (for async adapter detection)
   private queuedWebSocketRegistrations: Array<{
     namespace: string;
@@ -1344,6 +1348,13 @@ export class Moro extends EventEmitter {
     return this;
   }
 
+  private webSocketTapped(): { event: boolean; response: boolean } {
+    return (this.webSocketTaps ??= {
+      event: this.listenerCount('websocket:event') > 0,
+      response: this.listenerCount('websocket:response') > 0,
+    });
+  }
+
   private processWebSocketRegistration(
     namespace: string,
     handlers: Record<string, CallableFunction>,
@@ -1397,14 +1408,13 @@ export class Moro extends EventEmitter {
         // The handler's result, delivered: a reply frame or an envelope
         // response, or nothing.
         const settle = (result: any, callback: any) => {
-          if (this.listenerCount('websocket:response') > 0)
+          if (this.webSocketTapped().response)
             this.emit('websocket:response', { namespace, event, result });
           if (raw) {
             // Raw framing: the return value IS the reply frame
+            if (result === undefined || result === null) return;
             if (isFrame(result)) socket.send?.(result);
-            else if (result !== undefined && result !== null) {
-              socket.send?.(JSON.stringify(result));
-            }
+            else socket.send?.(JSON.stringify(result));
             return;
           }
           if (callback) callback(result);
@@ -1440,7 +1450,7 @@ export class Moro extends EventEmitter {
         // takes the same error path as a rejection, which the `.catch` of
         // the promise form was always meant to give it.
         socket.on(event, (data: any, callback: any) => {
-          if (this.listenerCount('websocket:event') > 0)
+          if (this.webSocketTapped().event)
             this.emit('websocket:event', { namespace, event, data });
           let result: any;
           try {
@@ -5007,6 +5017,31 @@ export class Moro extends EventEmitter {
   hasMailSystem(): boolean {
     return !!this.mailConfig || this.mailInitialized;
   }
+}
+
+// Every way a listener comes or goes ends in one of these (once() and what
+// events.on() and events.once() do call on(), a listener that has run once
+// calls removeListener()), and makes the app forget what it knew about who
+// listens to its WebSocket frames.
+for (const method of [
+  'on',
+  'addListener',
+  'prependListener',
+  'off',
+  'removeListener',
+  'removeAllListeners',
+] as const) {
+  Object.defineProperty(Moro.prototype, method, {
+    configurable: true,
+    writable: true,
+    value(this: Moro, ...args: unknown[]): unknown {
+      try {
+        return Reflect.apply(EventEmitter.prototype[method], this, args);
+      } finally {
+        this['webSocketTaps'] = undefined;
+      }
+    },
+  });
 }
 
 let currentApp: Moro | null = null;

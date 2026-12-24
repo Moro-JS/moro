@@ -2,6 +2,7 @@
 import { DatabaseAdapter, DatabaseTransaction } from '../../../types/database.js';
 import { createFrameworkLogger } from '../../logger/index.js';
 import { importDriver, tlsSocketOptions } from './driver-support.js';
+import { PostgresJsPool } from './postgres-js.js';
 import {
   quoteIdentifier as qi,
   quoteColumns,
@@ -10,6 +11,25 @@ import {
 } from './sql-safety.js';
 
 interface PostgreSQLConfig {
+  /**
+   * The package that talks to the server: `pg`, or `postgres` (postgres.js,
+   * version 4). Left out, it is `pg` where that is installed and `postgres`
+   * otherwise.
+   */
+  driver?: 'pg' | 'postgres';
+  /**
+   * With `postgres`: whether statements that come again are prepared on the
+   * server. Left out, they are, unless there is a connection pooler in between.
+   * `true` for a pooler that supports it: one in session mode, or PgBouncer with
+   * `max_prepared_statements`.
+   */
+  prepare?: boolean;
+  /**
+   * With `postgres`: when every connection is busy, send further queries down the
+   * busy ones without waiting for the answers (default false). It saves the most
+   * CPU time, and a quick query may have to wait behind a slow one.
+   */
+  pipeline?: boolean;
   host?: string;
   port?: number;
   user?: string;
@@ -29,6 +49,33 @@ interface PostgreSQLConfig {
     | boolean;
 }
 
+const NO_PG = 'pg package is required for PostgreSQL adapter. Install it with: npm install pg';
+
+/** The driver to use, as its name and its module. */
+async function loadDriver(wanted: PostgreSQLConfig['driver']): Promise<['pg' | 'postgres', any]> {
+  if (wanted !== undefined && wanted !== 'pg' && wanted !== 'postgres') {
+    throw new Error(`Unknown PostgreSQL driver "${wanted}". Use 'pg' or 'postgres'.`);
+  }
+  if (wanted === 'pg') return ['pg', await importDriver('pg', NO_PG)];
+  if (wanted === 'postgres') {
+    return [
+      'postgres',
+      await importDriver(
+        'postgres',
+        'postgres package is required for PostgreSQL adapter with driver: "postgres". Install it with: npm install postgres'
+      ),
+    ];
+  }
+  const neither = `${NO_PG} (or use the other driver: npm install postgres)`;
+  try {
+    return ['pg', await importDriver('pg', neither)];
+  } catch (error) {
+    // Only a package that is not there is passed over, not one that fails to load
+    if (!(error instanceof Error) || error.message !== neither) throw error;
+    return ['postgres', await importDriver('postgres', neither)];
+  }
+}
+
 export class PostgreSQLAdapter implements DatabaseAdapter {
   private pool: any;
   private logger = createFrameworkLogger('PostgreSQL');
@@ -39,11 +86,14 @@ export class PostgreSQLAdapter implements DatabaseAdapter {
   }
 
   private async initialize(config: PostgreSQLConfig): Promise<void> {
-    const pg = await importDriver(
-      'pg',
-      'pg package is required for PostgreSQL adapter. Install it with: npm install pg'
-    );
-    const { Pool } = pg.default;
+    const [name, driver] = await loadDriver(config.driver);
+    if (name === 'postgres') {
+      this.pool = new PostgresJsPool(driver.default, config, this.logger);
+      this.logger.info('PostgreSQL adapter initialized', 'PostgreSQL', { driver: 'postgres' });
+      return;
+    }
+
+    const { Pool } = driver.default;
     this.pool = new Pool({
       host: config.host || 'localhost',
       port: config.port || 5432,
@@ -53,6 +103,11 @@ export class PostgreSQLAdapter implements DatabaseAdapter {
       max: config.connectionLimit || 10,
       ssl: typeof config.ssl === 'object' ? tlsSocketOptions(config.ssl) : config.ssl || false,
     });
+
+    // `pg` reports a connection that is lost between two statements of a
+    // transaction as an event of the client, and an 'error' that nobody listens to
+    // ends the process. The transaction learns of it from its next statement.
+    this.pool.on('connect', (client: any) => client.on('error', () => {}));
 
     this.pool.on('error', (err: Error) => {
       this.logger.error('PostgreSQL pool error', 'Pool', {
@@ -82,9 +137,10 @@ export class PostgreSQLAdapter implements DatabaseAdapter {
     await this.pool.end();
   }
 
+  /** The driver's own object: a `pg` Pool, or the `sql` function of `postgres`. */
   async getPool() {
     await this.initPromise;
-    return this.pool;
+    return this.pool instanceof PostgresJsPool ? this.pool.share() : this.pool;
   }
 
   async query<T = any>(sql: string, params?: any[]): Promise<T[]> {
@@ -146,20 +202,31 @@ export class PostgreSQLAdapter implements DatabaseAdapter {
   async transaction<T>(callback: (tx: DatabaseTransaction) => Promise<T>): Promise<T> {
     await this.initPromise;
     const client = await this.pool.connect();
+    let unusable: Error | undefined;
 
     try {
       await client.query('BEGIN');
 
       const transaction = new PostgreSQLTransaction(client);
-      const result = await callback(transaction);
+      const result =
+        this.pool instanceof PostgresJsPool
+          ? await this.pool.during(() => callback(transaction))
+          : await callback(transaction);
 
       await client.query('COMMIT');
       return result;
     } catch (error) {
-      await client.query('ROLLBACK');
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        // The connection is gone, and the transaction with it. What went wrong
+        // first is what the caller has to know.
+        unusable = rollbackError as Error;
+      }
       throw error;
     } finally {
-      client.release();
+      if (unusable === undefined) client.release();
+      else client.release(unusable);
     }
   }
 }

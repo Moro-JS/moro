@@ -466,7 +466,7 @@ MoroJS does not open database connections from `moro.config.js`. Create an adapt
 ### PostgreSQL Configuration
 
 ```javascript
-// PostgreSQL (requires the `pg` package)
+// PostgreSQL (requires the `pg` package, or `postgres`)
 import fs from 'node:fs';
 import { createApp, PostgreSQLAdapter } from '@morojs/moro';
 

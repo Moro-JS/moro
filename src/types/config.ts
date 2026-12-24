@@ -442,6 +442,18 @@ export interface DatabaseConfig {
     password?: string;
     connectionLimit: number;
     ssl?: boolean;
+    /**
+     * The package that talks to the server: `pg`, or `postgres` (postgres.js,
+     * version 4). Left out, it is `pg` where that is installed, else `postgres`.
+     */
+    driver?: 'pg' | 'postgres';
+    /**
+     * With `postgres`: prepare statements that come again. Left out, they are
+     * prepared unless there is a connection pooler in between.
+     */
+    prepare?: boolean;
+    /** With `postgres`: send further queries down a busy connection (default false). */
+    pipeline?: boolean;
   };
   sqlite?: {
     filename: string;
@@ -703,6 +715,12 @@ export interface PerformanceConfig {
     brotli?: import('zlib').BrotliOptions;
     /** Keep one gzip encoder per setting and reset it between bodies (default true). */
     reuseEncoders?: boolean;
+    /**
+     * Let the native engine's own compressor encode replies that are asked
+     * for fast rather than small (gzip up to level 3, brotli up to quality 3).
+     * Default true; `false` keeps every reply on Node's encoders.
+     */
+    native?: boolean;
   };
   circuitBreaker: {
     enabled: boolean;

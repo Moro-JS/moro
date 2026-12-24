@@ -37,6 +37,7 @@ import {
   resolveCompressionSettings,
   compressBuffer,
   compressBufferSync,
+  enginePlanFor,
   shouldInline,
   DEFAULT_MAX_INLINE_BYTES,
   isCompressible,
@@ -182,12 +183,15 @@ const TPL_JSON_UTF8 = 1; // send() of a JSON-looking string
 const TPL_TEXT_UTF8 = 2; // send() of text, sendStatus()
 const TPL_OCTET = 3; // send() of a Buffer
 const TPL_NONE = 4; // end() with no headers set
+const TPL_JSON_ENCODED = 4; // + 1 for gzip, + 2 for br: json() compressed by the engine
 const TPL_HEADERS: ReadonlyArray<string[] | null> = [
   JSON_HEADER_PAIR,
   ['content-type', 'application/json; charset=utf-8'],
   ['content-type', 'text/plain; charset=utf-8'],
   ['content-type', 'application/octet-stream'],
   null,
+  [...JSON_HEADER_PAIR, 'content-encoding', 'gzip', 'vary', 'Accept-Encoding'],
+  [...JSON_HEADER_PAIR, 'content-encoding', 'br', 'vary', 'Accept-Encoding'],
 ];
 const TPL_CONTENT_TYPE: ReadonlyArray<string | undefined> = TPL_HEADERS.map(h => h?.[1]);
 const TPL_KINDS = TPL_HEADERS.length;
@@ -699,6 +703,8 @@ export class EngineResponse extends LazyEventEmitter {
   // materialise a header object for it, so getHeader('content-type') and a
   // late responseHeaders read answer from here (parity with the old path).
   private _impliedContentType: string | undefined = undefined;
+  // The same for the encoding of a reply that went out through a template.
+  private _impliedEncoding: 'gzip' | 'br' | undefined = undefined;
   // Terminal-write latch: headersSent means "head flushed" (true mid-stream
   // after writeHead/write), _ended means the body is complete
   private _ended = false;
@@ -729,6 +735,10 @@ export class EngineResponse extends LazyEventEmitter {
       // a reader materialising the object afterwards (a 'finish' listener,
       // a logger) must still see it.
       if (this._impliedContentType !== undefined) h['content-type'] = this._impliedContentType;
+      if (this._impliedEncoding !== undefined) {
+        h['content-encoding'] = this._impliedEncoding;
+        h['vary'] = 'Accept-Encoding';
+      }
       this._responseHeaders = h;
     }
     return h;
@@ -880,7 +890,10 @@ export class EngineResponse extends LazyEventEmitter {
     const headers = this._responseHeaders;
     const lower = name.toLowerCase();
     if (headers === undefined) {
-      return lower === 'content-type' ? this._impliedContentType : undefined;
+      if (lower === 'content-type') return this._impliedContentType;
+      if (this._impliedEncoding === undefined) return undefined;
+      if (lower === 'content-encoding') return this._impliedEncoding;
+      return lower === 'vary' ? 'Accept-Encoding' : undefined;
     }
     return headers[lower];
   }
@@ -973,6 +986,7 @@ export class EngineResponse extends LazyEventEmitter {
         this._emitDone();
         return;
       }
+      if (rh === undefined && this._jsonFromEngine(body, accept as string)) return;
       if (rh === undefined || !('content-type' in rh)) {
         this.responseHeaders['content-type'] = 'application/json';
       }
@@ -980,6 +994,29 @@ export class EngineResponse extends LazyEventEmitter {
     } catch (err) {
       this._failSafe('Failed to send JSON response', err);
     }
+  }
+
+  // A JSON reply without headers of the app's own, compressed by the engine on
+  // the way out: one native call, as for one that is not compressed, and no
+  // Buffer in between. False when this reply is not one for it, with nothing
+  // sent.
+  private _jsonFromEngine(body: string, accept: string): boolean {
+    const send = this._server._respondPreparedCompressed;
+    if (send === undefined || body === undefined) return false;
+    const s = (this._compression ?? this._server._compression) as CompressionSettings;
+    const plan = enginePlanFor(s);
+    if (body.length < s.threshold || body.length > plan.maxBytes) return false;
+    if (this.statusCode === 204 || this.statusCode === 304) return false;
+    const encoding = negotiateEncoding(accept, s.encodings);
+    const wanted = encoding === 'br' ? plan.br : encoding === 'gzip' ? plan.gzip : 0;
+    if (wanted === 0) return false;
+    const tpl = this._server._template(TPL_JSON_ENCODED + wanted, this.statusCode);
+    if (tpl <= 0 || !send(this._reqId, tpl, body, wanted)) return false;
+    this._impliedContentType = 'application/json';
+    this._impliedEncoding = encoding as 'gzip' | 'br';
+    this.headersSent = true;
+    this._emitDone();
+    return true;
   }
 
   // Buffered-response compression parity with the Node path. Terminal helper:
@@ -1045,6 +1082,26 @@ export class EngineResponse extends LazyEventEmitter {
       return;
     }
     if (bytes === -1) bytes = Buffer.byteLength(body as string);
+
+    // The engine's own compressor, where the settings leave it the choice.
+    const plan = enginePlanFor(s);
+    const wanted = encoding === 'br' ? plan.br : encoding === 'gzip' ? plan.gzip : 0;
+    const send = this._server._respondCompressed;
+    if (wanted !== 0 && send !== undefined && bytes <= plan.maxBytes) {
+      const headers = this.responseHeaders;
+      const vary = headers['vary'];
+      headers['content-encoding'] = encoding;
+      headers['vary'] = vary ? `${vary}, Accept-Encoding` : 'Accept-Encoding';
+      if (send(this._reqId, this.statusCode, this._headersFlat(), body, wanted)) {
+        this.headersSent = true;
+        this._emitDone();
+        return;
+      }
+      // It would not have become smaller: below, as if it had not been asked.
+      delete headers['content-encoding'];
+      if (vary === undefined) delete headers['vary'];
+      else headers['vary'] = vary;
+    }
 
     // A small body is compressed on this thread: cheaper than the threadpool
     // round trip, and the reply goes out in the same native call an
@@ -1949,6 +2006,22 @@ export class MoroEngineServer {
   /** @internal */ _respondPrepared?: (reqId: number, tplId: number, body: any) => void;
   /** @internal */ _respondPreparedEmpty?: (reqId: number, tplId: number) => void;
   /** @internal */ _endWith?: (reqId: number, chunk: any) => void;
+  // Replies compressed by the engine itself (engine >= 1.4.1,
+  // capabilities.compression): 1 for gzip, 2 for br. They return false, with
+  // nothing sent, for a body that would not become smaller.
+  /** @internal */ _respondPreparedCompressed?: (
+    reqId: number,
+    tplId: number,
+    body: any,
+    encoding: number
+  ) => boolean;
+  /** @internal */ _respondCompressed?: (
+    reqId: number,
+    status: number,
+    headers: string[] | null,
+    body: any,
+    encoding: number
+  ) => boolean;
   private _templatesOn = false;
   // Engine-answered static routes (engine >= 1.1.6, capabilities.staticRoutes):
   // a fixed reply for one (method, path) that the engine sends without calling
@@ -2213,6 +2286,14 @@ export class MoroEngineServer {
       this._respondPreparedEmpty = surface.respondPreparedEmpty;
       this._endWith = surface.endWith;
       this._templatesOn = true;
+    }
+    if (
+      this._capabilities?.compression === true &&
+      typeof surface.respondCompressed === 'function' &&
+      typeof surface.respondPreparedCompressed === 'function'
+    ) {
+      this._respondCompressed = surface.respondCompressed;
+      if (this._templatesOn) this._respondPreparedCompressed = surface.respondPreparedCompressed;
     }
     // Both need the matching clear function as well: a route the engine
     // could not be asked to give back is never handed to it.

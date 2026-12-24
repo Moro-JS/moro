@@ -97,6 +97,10 @@ export class EngineWebSocketAdapter implements WebSocketAdapter {
   // Every open socket, from the engine's open callback to its close callback,
   // including one whose namespace middleware has not given its verdict yet.
   private byWsId = new Map<number, EngineConnectionWrapper>();
+  // The one the last message was for: the messages of one read arrive one
+  // after another, and the engine's ids are never 0.
+  private lastWsId = 0;
+  private lastConnection: EngineConnectionWrapper | undefined = undefined;
   private logger = createFrameworkLogger('ENGINE_WS');
   private customIdGenerator?: () => string;
   private connectionCounter = 0;
@@ -327,8 +331,17 @@ export class EngineWebSocketAdapter implements WebSocketAdapter {
     ns.handleConnection(connection);
   }
 
-  private handleMessage(wsId: number, data: any, isBinary: boolean): void {
+  private connectionOf(wsId: number): EngineConnectionWrapper | undefined {
     const connection = this.byWsId.get(wsId);
+    if (connection) {
+      this.lastWsId = wsId;
+      this.lastConnection = connection;
+    }
+    return connection;
+  }
+
+  private handleMessage(wsId: number, data: any, isBinary: boolean): void {
+    const connection = wsId === this.lastWsId ? this.lastConnection : this.connectionOf(wsId);
     if (!connection) return;
     if (connection.raw) {
       // Raw namespace: no envelope, no parse - the frame is the message
@@ -367,9 +380,16 @@ export class EngineWebSocketAdapter implements WebSocketAdapter {
     if (!connection) return;
     connection.connected = false;
     connection.handleDisconnect(code);
+    this.forgetLast(wsId);
     this.byWsId.delete(wsId);
     connection.leaveNamespace();
     this.reportCounted(connection);
+  }
+
+  private forgetLast(wsId: number): void {
+    if (wsId !== this.lastWsId) return;
+    this.lastWsId = 0;
+    this.lastConnection = undefined;
   }
 
   // The totals behind the one WARN line each of these got at its first
@@ -419,6 +439,7 @@ export class EngineWebSocketAdapter implements WebSocketAdapter {
       conn.leaveNamespace();
       this.reportCounted(conn);
     }
+    this.forgetLast(this.lastWsId);
     this.byWsId.clear();
   }
 
@@ -800,21 +821,35 @@ class EngineConnectionWrapper implements WebSocketConnection {
   /** Raw namespace: a text frame reaches the 'message' handlers verbatim */
   handleRawText(text: string): void {
     if (!this.connected) return;
-    for (const handler of this.anyHandlers) this.runHandler(handler, 'message', text);
+    for (const handler of this.anyHandlers) this.runHandlerWithTwo(handler, 'message', text);
     for (const handler of this.messageHandlers) this.runHandler(handler, text);
   }
 
   // A user handler throwing must not kill the connection, skip sibling
-  // handlers, or (via the native callback) get swallowed silently.
-  private runHandler(fn: (...args: any[]) => void, ...args: any[]): void {
+  // handlers, or (via the native callback) get swallowed silently. One
+  // argument or two, as the handler is owed: collecting them in an array and
+  // spreading it again was a cost of every frame.
+  private runHandler(fn: (...args: any[]) => void, arg: any): void {
     try {
-      fn(...args);
+      fn(arg);
     } catch (error) {
-      this.logger.error(
-        `WebSocket handler threw: ${error instanceof Error ? error.message : String(error)}`,
-        'Handler'
-      );
+      this.handlerThrew(error);
     }
+  }
+
+  private runHandlerWithTwo(fn: (...args: any[]) => void, first: any, second: any): void {
+    try {
+      fn(first, second);
+    } catch (error) {
+      this.handlerThrew(error);
+    }
+  }
+
+  private handlerThrew(error: unknown): void {
+    this.logger.error(
+      `WebSocket handler threw: ${error instanceof Error ? error.message : String(error)}`,
+      'Handler'
+    );
   }
 
   handleMessage(data: any): void {
@@ -830,9 +865,11 @@ class EngineConnectionWrapper implements WebSocketConnection {
       ? (response?: any) => this.emit(`${event}:response`, response)
       : undefined;
 
-    for (const handler of this.anyHandlers) this.runHandler(handler, event, eventData);
+    for (const handler of this.anyHandlers) this.runHandlerWithTwo(handler, event, eventData);
     const handlers = this.eventHandlers.get(event);
-    if (handlers) for (const handler of handlers) this.runHandler(handler, eventData, callback);
+    if (handlers) {
+      for (const handler of handlers) this.runHandlerWithTwo(handler, eventData, callback);
+    }
   }
 
   handleBinary(data: any): void {

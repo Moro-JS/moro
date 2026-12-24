@@ -158,6 +158,9 @@ export interface EngineCapabilities {
   /** What all connections hold in buffers together is bounded, and the
    *  memoryBudget option sets the bound. Gates server.limits.memoryBudget. */
   bufferBudget: boolean;
+  /** respondCompressed() and its like exist (engine >= 1.4.1): the engine
+   *  compresses replies itself. Gates compression.native. */
+  compression: boolean;
 }
 
 // One place to name every boolean flag: getEngineCapabilities coerces each
@@ -188,6 +191,7 @@ const CAP_KEYS = [
   'bodyLent',
   'idleSparesDrainingResponse',
   'bufferBudget',
+  'compression',
 ] as const;
 
 /** The TLS library a loaded @morojs/engine terminates TLS with (1.1.20+). */
