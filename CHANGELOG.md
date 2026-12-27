@@ -1,3 +1,31 @@
+## [1.9.8] - 2026-12-27
+
+### Added
+
+- **MoroJS serves gRPC itself with `app.grpcInit({ adapter: 'engine' })`**, on the port of `app.listen()`, beside your HTTP routes and WebSockets and with the same TLS. Give it a `port` and it listens there instead. Handlers, gRPC middleware, `.proto` files and clients stay as they are. In our benchmark a small unary call takes 0.9 µs of CPU time instead of 22. In a clustered app every worker answers calls, where until now the primary answered them all. The server needs only the `@grpc/proto-loader` package. `'grpc-js'` stays the default.
+- **More control over gRPC connections with this adapter.** `compression: true` sends replies from 1 KB up gzipped to clients that accept it. `maxConcurrentCalls`, `keepaliveTimeMs` and `keepaliveTimeoutMs` do what their names say, and a maximum connection age in `channelOptions` spreads long-lived clients over the workers.
+- **`app.grpcService()` takes options for `@grpc/proto-loader` as its fifth argument**, such as `includeDirs` for a `.proto` file that imports others.
+
+### Changed
+
+- **`@morojs/engine` is required at 1.4.2 or a later 1.4.x** (it was 1.4.1 or later). Over HTTP/2, a header the client has already received is sent as a single byte from then on: the headers of a small JSON reply take 4 bytes instead of 72, and with a dozen security headers 17 instead of 727. In our benchmark the same client gets about 10% more small replies a second. See the [engine notes](https://github.com/Moro-JS/engine/releases/tag/v1.4.2).
+
+### Fixed
+
+- **Some HTTP/2 clients could not read any reply** from the native engine: those that ask for a header table smaller than 4,096 bytes (engine 1.1.19 to 1.4.1).
+- **Several large uploads at once on one HTTP/2 or HTTP/3 connection** could be refused when they came to more than 40 MB together. All of them complete now.
+- **An HTTP/3 request was cut off when its handler took longer than the idle timeout.**
+- **`req` and `res` on the native engine lacked `prependListener()`, `listeners()`, `eventNames()` and `setMaxListeners()`**, and their listeners were called without `this`. Both now work as in Node.js.
+
+### Docs
+
+- Serving gRPC on the app's port, in a cluster and behind nginx (`docs/GRPC_GUIDE.md`), and what a call costs (`docs/PERFORMANCE.md`).
+
+### Upgrading
+
+- Nothing to change. Apps that use gRPC stay on `@grpc/grpc-js` until they set `adapter: 'engine'`.
+- When you switch to the app's port, note that `app.use()` middleware does not run for gRPC calls. Keep authentication in gRPC middleware.
+
 ## [1.9.7] - 2026-12-24
 
 ### Added
