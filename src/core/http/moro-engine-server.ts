@@ -15,6 +15,7 @@
 // Node servers live in ./utils.
 
 import { setImmediate } from 'node:timers';
+import type { AsyncResource } from 'node:async_hooks';
 import { randomUUID } from 'crypto';
 import { createFrameworkLogger } from '../logger/index.js';
 import { HttpRequest, HttpResponse, HttpHandler, Middleware } from '../../types/http.js';
@@ -63,6 +64,14 @@ import {
   type ProxyTrust,
 } from './utils/trust-proxy.js';
 import { dispatchMiddleware, WAIT_UNLESS_ANSWERED } from './utils/middleware-dispatch.js';
+import {
+  ASYNC_CONTEXT,
+  callInAsyncContext,
+  currentAsyncContext,
+  holdAsyncContext,
+  inAsyncContext,
+  keepAsyncContext,
+} from './utils/async-context.js';
 import {
   attachmentDisposition,
   clearRepresentationHeaders,
@@ -352,6 +361,9 @@ export class EngineRequest extends LazyEventEmitter {
   _headers: Record<string, string> | undefined = undefined;
   _cookies: Record<string, string> | undefined = undefined;
   _context: Record<string, any> | undefined = undefined;
+  /** Where the rest of the request runs, once a middleware has called next()
+   *  (utils/async-context). Not req.context, which is the application's. */
+  [ASYNC_CONTEXT]: AsyncResource | undefined = undefined;
   _requestId: string | undefined = undefined;
   _ip: string | undefined = undefined;
   _socket: any = undefined;
@@ -2826,7 +2838,14 @@ export class MoroEngineServer {
       const methodIdx = d[3 * i + 1] as number;
       const pi = d[3 * i + 2] as number;
       const path = pi === 0xffffffff ? getPath(reqId) : (paths[pi] as string);
-      this.dispatchOne(reqId, methodIdx, path);
+      // Those that come together are still each a request of its own to an
+      // AsyncLocalStorage: what one of them is given with enterWith(), its user
+      // say, is not there for the next. (One that comes alone has the context
+      // of the engine's callback for itself.)
+      if (count === 1) this.dispatchOne(reqId, methodIdx, path);
+      else {
+        currentAsyncContext().runInAsyncScope(this.dispatchOne, this, reqId, methodIdx, path);
+      }
       const next = ctl[0] as number;
       if (next === i) return i + 1;
       if (next >= count) return count;
@@ -3114,16 +3133,22 @@ export class MoroEngineServer {
 
       // Run the handler chain: middleware-style (req,res,next) links run in
       // order; the final handler's return value (if any) is sent as JSON.
+      if (route.handlers.length > 1) holdAsyncContext(httpReq);
       for (let i = 0; i < route.handlers.length; i++) {
         if (httpRes.headersSent) break;
         const handler = route.handlers[i] as any;
         const isLast = i === route.handlers.length - 1;
         if (isLast) {
-          const result = handler(httpReq as any, httpRes as any);
-          const value = result && typeof result.then === 'function' ? await result : result;
-          if (value !== undefined && !httpRes.headersSent) {
-            (httpRes as any).json(value);
-          }
+          const answer = (value: unknown) => {
+            if (value !== undefined && !httpRes.headersSent) (httpRes as any).json(value);
+          };
+          const last = () => {
+            const result = handler(httpReq as any, httpRes as any);
+            return result && typeof result.then === 'function'
+              ? result.then(answer)
+              : answer(result);
+          };
+          await inAsyncContext(httpReq, last, undefined);
         } else {
           await new Promise<void>((resolve, reject) => {
             let settled = false;
@@ -3136,14 +3161,30 @@ export class MoroEngineServer {
                 resolve();
               }
             };
+            // As in dispatchMiddleware: next() says in which context the rest
+            // runs, unless a plain callback calls it later
+            let decides = true;
+            const next = (err?: Error) => {
+              if (!settled && decides) keepAsyncContext(httpReq);
+              done(err);
+            };
             try {
-              const r = handler(httpReq as any, httpRes as any, done);
+              const r = callInAsyncContext(
+                httpReq,
+                () => settled,
+                handler,
+                httpReq as any,
+                httpRes as any,
+                next
+              );
               if (r && typeof r.then === 'function') {
                 r.then(() => done(), done);
               } else if (httpRes.headersSent) {
                 // A middleware that ended the response without calling next()
                 // would otherwise leave this await unresolved - unblock the chain.
                 done();
+              } else {
+                decides = false;
               }
             } catch (e) {
               done(e as Error);
@@ -3274,22 +3315,22 @@ export class MoroEngineServer {
         } catch (error) {
           proceed = false;
           chain = undefined;
-          void this.handleDispatchError(error, httpReq, httpRes);
+          this.failInContext(error, httpReq, httpRes);
         }
         if (chain) {
           // The chain went async: route once it settles, unless it answered.
           proceed = false;
           chain.then(
             () => {
-              if (!httpRes.headersSent) this.dispatchRouter(httpReq, httpRes);
+              if (!httpRes.headersSent) this.routeInContext(httpReq, httpRes);
             },
-            error => void this.handleDispatchError(error, httpReq, httpRes)
+            error => this.failInContext(error, httpReq, httpRes)
           );
         } else if (httpRes.headersSent) {
           proceed = false; // a middleware answered the request itself
         }
       }
-      if (proceed) this.dispatchRouter(httpReq, httpRes);
+      if (proceed) this.routeInContext(httpReq, httpRes);
     } else {
       void this.handleRequest(httpReq, httpRes);
     }
@@ -3308,9 +3349,24 @@ export class MoroEngineServer {
     }
   }
 
-  // The router dispatch of the sync fast path, and of a global middleware
-  // chain's async continuation: the unified router, then the direct route
-  // table and the 404 behind it, with the same error shaping as handleRequest.
+  // What comes after the global middleware chain runs in the async context the
+  // last of them called next() in (utils/async-context): the router with the
+  // handler, and the error path.
+  private routeInContext(httpReq: EngineRequest, httpRes: EngineResponse): void {
+    const context = httpReq[ASYNC_CONTEXT];
+    if (context === undefined) this.dispatchRouter(httpReq, httpRes);
+    else context.runInAsyncScope(this.dispatchRouter, this, httpReq, httpRes);
+  }
+  private failInContext(error: unknown, httpReq: EngineRequest, httpRes: EngineResponse): void {
+    void inAsyncContext(httpReq, this.handleDispatchError, this, error, httpReq, httpRes);
+  }
+
+  // The router dispatch, once the global middleware has let a request
+  // through: the unified router first, which carries the full route feature
+  // set (per-route middleware, validation, auth, ...), then the direct route
+  // table and the 404 behind it. The table is only a fallback for when the
+  // unified router singleton was reset out from under a listening app (as the
+  // test harness does), so it must never shadow the richer path.
   private dispatchRouter(httpReq: EngineRequest, httpRes: EngineResponse): void {
     const routerHandler = this.routerHandler;
     if (!routerHandler) {
@@ -3451,34 +3507,9 @@ export class MoroEngineServer {
         if (httpRes.headersSent) return;
       }
 
-      // Unified router first - it carries the full route feature set
-      // (per-route middleware, validation, auth, ...). The direct route table
-      // below is only a fallback for when the unified router singleton was
-      // reset out from under a listening app (as the test harness does), so it
-      // must never shadow the richer unified-router path.
-      const routerHandler = this.routerHandler;
-      if (routerHandler) {
-        const handled = routerHandler(
-          httpReq as any as HttpRequest,
-          httpRes as any as HttpResponse
-        );
-        if (handled) {
-          if (typeof (handled as any).then === 'function') {
-            if (await handled) return;
-          } else {
-            return;
-          }
-        }
-      }
-
-      // Direct route table fallback (parity with node's dual registration -
-      // survives a UnifiedRouter reset)
-      if (await this.dispatchDirectRoute(httpReq, httpRes)) return;
-
-      // No route matched
-      if (!httpRes.headersSent && !httpRes.writableEnded) this.answerUnrouted(httpReq, httpRes);
+      this.routeInContext(httpReq, httpRes);
     } catch (error) {
-      await this.handleDispatchError(error, httpReq, httpRes);
+      this.failInContext(error, httpReq, httpRes);
     }
   }
 

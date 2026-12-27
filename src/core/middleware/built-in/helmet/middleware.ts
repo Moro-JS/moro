@@ -1,6 +1,7 @@
 // Helmet Security Headers Middleware
 import { Middleware } from '../../../../types/http.js';
 import { HelmetCore, HelmetOptions, tagHelmetMiddleware } from './core.js';
+import { inSameContext } from '../../../http/utils/async-context.js';
 
 /**
  * Create Helmet security headers middleware
@@ -24,10 +25,10 @@ import { HelmetCore, HelmetOptions, tagHelmetMiddleware } from './core.js';
 export function createHelmetMiddleware(options: HelmetOptions = {}): Middleware {
   const core = new HelmetCore(options);
 
-  const helmetMiddleware: Middleware = (req, res, next) => {
+  const helmetMiddleware: Middleware = inSameContext((req, res, next) => {
     core.applyHeaders(req, res);
     next();
-  };
+  });
   // Lets the built-in hooks that answer early (rate limit, CORS, CSRF) put
   // the same headers on their responses when this is registered globally.
   return tagHelmetMiddleware(helmetMiddleware, core);

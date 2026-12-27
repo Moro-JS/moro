@@ -55,6 +55,7 @@ import { createAppConfig, createAppConfigAsync, type AppConfig } from './core/co
 // Runtime System Integration
 import { RuntimeAdapter, RuntimeType, createRuntimeAdapter } from './core/runtime/index.js';
 import { runGlobalMiddleware } from './core/runtime/base-adapter.js';
+import { inAsyncContext } from './core/http/utils/async-context.js';
 // Job System Integration
 import {
   JobScheduler,
@@ -1976,6 +1977,26 @@ export class Moro extends EventEmitter {
     // It runs where the servers run it: after the request hooks, before the
     // documentation routes and the router.
     const httpServer = (this.coreFramework as any).httpServer;
+    // What a request that got through it goes on to
+    const route = async (req: HttpRequest, res: HttpResponse) => {
+      // Add documentation middleware first (if enabled)
+      try {
+        const docsMiddleware = this.documentation.getDocsMiddleware();
+        await docsMiddleware(req, res, () => {});
+        if (res.headersSent) return;
+      } catch {
+        // Documentation not enabled, that's fine
+      }
+
+      // Try unified router first (handles all routes)
+      const handled = await this.unifiedRouter.handleRequest(req, res);
+      if (handled) return;
+
+      // Handle legacy direct routes (backward compatibility)
+      if (this.routes.length > 0) {
+        await this.handleDirectRoutes(req, res);
+      }
+    };
     const handler = async (req: HttpRequest, res: HttpResponse) => {
       try {
         if (hookManager.hasHooks('request')) {
@@ -2003,30 +2024,15 @@ export class Moro extends EventEmitter {
                 this.logger.error(`Error hook error: ${hookError?.message || hookError}`, 'Hooks');
               }
             }
-            await this.answerGlobalMiddlewareError(error, req, res);
+            await inAsyncContext(req, this.answerGlobalMiddlewareError, this, error, req, res);
             return;
           }
           // A middleware answered the request itself (a guard, a preflight)
           if (res.headersSent) return;
         }
 
-        // Add documentation middleware first (if enabled)
-        try {
-          const docsMiddleware = this.documentation.getDocsMiddleware();
-          await docsMiddleware(req, res, () => {});
-          if (res.headersSent) return;
-        } catch {
-          // Documentation not enabled, that's fine
-        }
-
-        // Try unified router first (handles all routes)
-        const handled = await this.unifiedRouter.handleRequest(req, res);
-        if (handled) return;
-
-        // Handle legacy direct routes (backward compatibility)
-        if (this.routes.length > 0) {
-          await this.handleDirectRoutes(req, res);
-        }
+        // (in the async context the last middleware called next() in)
+        await inAsyncContext(req, route, undefined, req, res);
       } catch (error) {
         if (hookManager.hasHooks('error')) {
           try {
@@ -2548,6 +2554,14 @@ export class Moro extends EventEmitter {
       // phases, in the same order, before the handler.
       const registered = route.registered;
 
+      // The handler, and its return value as the reply
+      const answer = async (req: any, res: any) => {
+        const result = await handler(req, res);
+        if (result && !res.headersSent) {
+          res.json(result);
+        }
+      };
+
       // Create a wrapper handler that runs those phases and handles return values
       const wrappedHandler = async (req: any, res: any) => {
         try {
@@ -2573,15 +2587,12 @@ export class Moro extends EventEmitter {
           }
 
           // Execute the actual handler
-          const result = await handler(req, res);
-          if (result && !res.headersSent) {
-            res.json(result);
-          }
+          await inAsyncContext(req, answer, undefined, req, res);
         } catch (error) {
           // Route through user-registered error handler first, if any.
           if (this.errorHandler && !res.headersSent) {
             try {
-              const handlerResult = this.errorHandler(error, req, res);
+              const handlerResult = inAsyncContext(req, this.errorHandler, this, error, req, res);
               if (handlerResult && typeof (handlerResult as any).then === 'function') {
                 await handlerResult;
               }

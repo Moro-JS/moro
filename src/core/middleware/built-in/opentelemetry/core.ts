@@ -464,12 +464,10 @@ export class OpenTelemetryCore {
     return { duration, active };
   }
 
-  // The servers run the middleware chain iteratively: next() only records that
-  // this middleware is done, and the following middleware, the router and the
-  // handler run after it returns - so context.with(ctx, next) would scope the
-  // span to nothing. The AsyncLocalStorage context manager (the SDK's default
-  // on Node) keeps its store on the current async resource: entering it makes
-  // the span current for the rest of this request's synchronous dispatch and
+  // The AsyncLocalStorage context manager (the SDK's default on Node) keeps its
+  // store in the current async context, and what comes after this middleware
+  // runs in the context its next() is called in (http/utils/async-context):
+  // entering the store makes the span current for the rest of this request and
   // for every async continuation it spawns - route middleware, handlers,
   // instrumented database and HTTP clients. The store is deliberately not
   // exited at the end: that runs from the response's own events, on another

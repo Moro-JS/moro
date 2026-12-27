@@ -49,6 +49,13 @@ import {
   type SSLConfigInput,
 } from './http/utils/ssl-config.js';
 import type { EngineStats } from './http/utils/engine-stats.js';
+import {
+  callInAsyncContext,
+  holdAsyncContext,
+  inAsyncContext,
+  inSameContext,
+  keepAsyncContext,
+} from './http/utils/async-context.js';
 import { clientAddress, compileTrustProxy } from './http/utils/trust-proxy.js';
 import {
   helmetOptionsFromConfig,
@@ -659,7 +666,7 @@ export class Moro extends EventEmitter {
   }
 
   private requestLoggingMiddleware() {
-    return (req: HttpRequest, res: HttpResponse, next: () => void) => {
+    return inSameContext((req: HttpRequest, res: HttpResponse, next: () => void) => {
       const startTime = Date.now();
 
       res.on('finish', () => {
@@ -670,7 +677,7 @@ export class Moro extends EventEmitter {
       });
 
       next();
-    };
+    });
   }
 
   // Public API for adding middleware
@@ -897,40 +904,36 @@ export class Moro extends EventEmitter {
       Math.max(1, Math.ceil((this.config.performance?.circuitBreaker?.resetTimeout ?? 0) / 1000))
     );
 
-    return async (req: HttpRequest, res: HttpResponse) => {
+    const requestIdOf = (req: HttpRequest): string => {
       const clientRequestId = req.headers['x-request-id'];
-      const requestId =
-        typeof clientRequestId === 'string' && CLIENT_REQUEST_ID.test(clientRequestId)
-          ? clientRequestId
-          : crypto.randomBytes(8).toString('hex');
+      return typeof clientRequestId === 'string' && CLIENT_REQUEST_ID.test(clientRequestId)
+        ? clientRequestId
+        : crypto.randomBytes(8).toString('hex');
+    };
 
+    const fail = (error: any, res: HttpResponse, requestId: string): never => {
+      this.logger.error(`Route handler error [${requestId}]: ${error.message}`, 'Handler', {
+        requestId,
+        handlerKey,
+        stack: error.stack,
+      });
+      // An application that registered an error handler answers this error
+      // itself, as it does for a route registered on the app: the error is
+      // rethrown unanswered and the server offers it to that handler before
+      // its own default. With no error handler the answer is the 500 below.
+      if (!res.headersSent && !this.hasErrorHandler()) {
+        res.status(500).json({
+          success: false,
+          error: 'Internal server error',
+          requestId,
+        });
+      }
+      throw error;
+    };
+
+    // The route, for a request its middleware has let through
+    const run = async (req: HttpRequest, res: HttpResponse, requestId: string): Promise<any> => {
       try {
-        // Apply module-level middleware first
-        if (moduleMiddleware && moduleMiddleware.length > 0) {
-          const moduleMiddlewareExecuted = await this.executeModuleMiddleware(
-            moduleMiddleware,
-            req,
-            res
-          );
-          if (!moduleMiddlewareExecuted) {
-            // Middleware handled response or stopped execution
-            return;
-          }
-        }
-
-        // Apply route-level middleware
-        if (routeMiddleware && routeMiddleware.length > 0) {
-          const routeMiddlewareExecuted = await this.executeModuleMiddleware(
-            routeMiddleware,
-            req,
-            res
-          );
-          if (!routeMiddlewareExecuted) {
-            // Middleware handled response or stopped execution
-            return;
-          }
-        }
-
         // Try to get functional handler first, then fall back to service-based
         let handler;
         let useEnhancedReq = false;
@@ -1228,25 +1231,28 @@ export class Moro extends EventEmitter {
 
         return result;
       } catch (error: any) {
-        this.logger.error(`Route handler error [${requestId}]: ${error.message}`, 'Handler', {
-          requestId,
-          handlerKey,
-          stack: error.stack,
-        });
-        // An application that registered an error handler answers this error
-        // itself, as it does for a route registered on the app: the error is
-        // rethrown unanswered and the server offers it to that handler before
-        // its own default. With no error handler the answer is the 500 below.
-        if (!res.headersSent && !this.hasErrorHandler()) {
-          res.status(500).json({
-            success: false,
-            error: 'Internal server error',
-            requestId,
-          });
-        }
-        throw error;
+        fail(error, res, requestId);
       }
     };
+
+    // Behind middleware: the module's own first, then the route's
+    const runGuarded = async (req: HttpRequest, res: HttpResponse, requestId: string) => {
+      try {
+        for (const list of [moduleMiddleware, routeMiddleware]) {
+          // false: a middleware answered the request, or stopped it
+          if (list?.length && !(await this.executeModuleMiddleware(list, req, res))) return;
+        }
+      } catch (error: any) {
+        inAsyncContext(req, fail, undefined, error, res, requestId);
+      }
+      // In the async context the last of them called next() in
+      return inAsyncContext(req, run, undefined, req, res, requestId);
+    };
+
+    return (req: HttpRequest, res: HttpResponse) =>
+      moduleMiddleware?.length || routeMiddleware?.length
+        ? runGuarded(req, res, requestIdOf(req))
+        : run(req, res, requestIdOf(req));
   }
 
   // Whether app.setErrorHandler() was called. The handler is kept by the
@@ -1271,6 +1277,10 @@ export class Moro extends EventEmitter {
     } catch {
       // Middleware manager not registered, will fall back to built-in only
     }
+
+    // They run behind awaits of this function: what one of them does to the
+    // async context is handed on through the request (http/utils/async-context)
+    holdAsyncContext(req);
 
     for (const mw of middleware) {
       let resolvedMiddleware: any;
@@ -1343,16 +1353,22 @@ export class Moro extends EventEmitter {
           // The standard (req, res, next) contract: next(err) aborts the chain
           // and goes to the error path. It must never reach the handler - that
           // is how a guard denies a request.
+          // Where it is called is where the rest runs, unless a plain callback
+          // calls it later.
+          let decides = true;
           const next = (err?: unknown) => {
+            if (!settled && decides) keepAsyncContext(req);
             if (isNextError(err)) fail(err);
             else done();
           };
 
-          const result = resolvedMiddleware(req, res, next);
+          const result = callInAsyncContext(req, () => settled, resolvedMiddleware, req, res, next);
 
           // Handle async middleware
           if (result && typeof result.then === 'function') {
             result.then(() => done(), fail);
+          } else {
+            decides = false;
           }
         });
 

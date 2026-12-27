@@ -637,6 +637,8 @@ app.use(async app => {
 });
 ```
 
+What comes after a middleware runs in the async context its `next()` was called in, so a value given to `AsyncLocalStorage.run(value, next)` is there for the handler. See [Data for One Request](./MIDDLEWARE_GUIDE.md#data-for-one-request-with-asynclocalstorage) in the Middleware Guide.
+
 #### app.use(prefix, middleware)
 
 Run a `(req, res, next)` middleware (or an `(err, req, res, next)` error middleware) only for the requests at or under a path prefix.

@@ -1874,6 +1874,48 @@ the configuration file or `MORO_ROUTING_STRICT_MIDDLEWARE=true`. It is off by
 default. A middleware that calls `next()` before it returns costs nothing
 more with it.
 
+### Data for One Request with `AsyncLocalStorage`
+
+Node's `AsyncLocalStorage` gives everything a request calls access to a value,
+without passing `req` along:
+
+```typescript
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+export const currentUser = new AsyncLocalStorage();
+
+app.use(async (req, res, next) => {
+  const user = await getUserFromToken(req.headers.authorization);
+  currentUser.run(user, next);
+});
+
+// In a handler, or in anything it calls:
+currentUser.getStore();
+```
+
+What comes after a middleware runs in the context its `next()` was called in:
+the next middleware, the handler and the error handler. That is so for
+`app.use()`, routers, routes and modules, on every server, and for
+`enterWith(value)` followed by `next()` as well. Every request has a context of
+its own.
+
+There is one exception. When a plain callback calls `next()` after the
+middleware has returned, the rest of the request keeps the context the
+middleware left, because a database driver may run its callbacks in the context
+of another request. To pass on a value from a callback, await it first:
+
+```typescript
+app.use(async (req, res, next) => {
+  const session = await new Promise((resolve, reject) => {
+    store.get(req.cookies.sid, (err, found) => (err ? reject(err) : resolve(found)));
+  });
+  currentSession.run(session, next);
+});
+```
+
+`run(value, next)` in a middleware needs MoroJS 1.9.9 or later. Up to 1.9.8 the
+value was gone once the middleware had returned.
+
 ### Middleware Execution Order
 
 Route features execute in a fixed order, regardless of the order you chain

@@ -39,6 +39,7 @@ import { clientAddress, type ProxyTrust } from './utils/trust-proxy.js';
 import { negotiateEncoding, type Encoding } from './utils/compression.js';
 import { parseBufferedBody, payloadTooLarge, type BodyParseLimits } from './utils/body-parser.js';
 import { dispatchMiddleware, WAIT_UNLESS_ANSWERED } from './utils/middleware-dispatch.js';
+import { inAsyncContext, inOwnAsyncContext } from './utils/async-context.js';
 import {
   clearCookieOptions,
   serializeCookie,
@@ -748,7 +749,7 @@ export class MoroHttp2Server {
     // Handle streams (HTTP/2 requests). Wrap so the async handler's promise is
     // always caught - a rejection escaping here becomes an unhandled rejection
     // that can crash the process.
-    this.server.on('stream', (stream: ServerHttp2Stream, headers: IncomingHttpHeaders) => {
+    const onStream = (stream: ServerHttp2Stream, headers: IncomingHttpHeaders) => {
       if (this.grpc !== undefined && isGrpcRequest(headers)) {
         this.grpc.onStream(stream, headers);
         return;
@@ -758,7 +759,8 @@ export class MoroHttp2Server {
           error: error instanceof Error ? error.message : String(error),
         });
       });
-    });
+    };
+    this.server.on('stream', inOwnAsyncContext(onStream));
 
     // With allowHTTP1 (the default) Node accepts a TLS client that negotiated
     // http/1.1 and parses its request, but this server only handles streams:
@@ -1037,68 +1039,11 @@ export class MoroHttp2Server {
         return;
       }
 
-      // Unified router direct dispatch
-      const routerHandler = this.routerHandler;
-      if (routerHandler) {
-        const handled = routerHandler(httpReq, httpRes);
-        if (handled) {
-          if (typeof (handled as any).then === 'function') {
-            if (await handled) return;
-          } else {
-            return;
-          }
-        }
-        if (httpRes.headersSent) return;
-      }
-
-      // Find matching route (path is always set after URL parsing)
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      const route = this.findRoute(method || MoroHttp2Server.METHOD_GET, httpReq.path!);
-      if (!route) {
-        // The reply to a request nothing answered (unroutedStatus).
-        const status = unroutedStatus(method, httpReq.path);
-        if (status === 204) {
-          httpRes.statusCode = 204;
-          httpRes.setHeader('Allow', ALLOWED_METHODS);
-          httpRes.end();
-          return;
-        }
-        const body =
-          status === 501 ? NOT_IMPLEMENTED_BUFFER : MoroHttp2Server.RESPONSE_TEMPLATES.notFound;
-        httpRes.statusCode = status;
-        httpRes.setHeader('Content-Type', 'application/json; charset=utf-8');
-        httpRes.setHeader('Content-Length', body.length);
-        httpRes.end(body);
-        return;
-      }
-
-      // Extract path parameters
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      const matches = httpReq.path!.match(route.pattern);
-      if (matches) {
-        httpReq.params = this.poolManager.acquireParams();
-        const paramNames = route.paramNames;
-        for (let i = 0; i < paramNames.length; i++) {
-          const paramName = paramNames[i];
-          const value = matches[i + 1];
-          if (paramName !== undefined && value !== undefined) {
-            httpReq.params[paramName] = value;
-          }
-        }
-      }
-
-      // Execute route middleware
-      if (route.middleware.length > 0) {
-        await this.executeMiddleware(route.middleware, httpReq, httpRes);
-      }
-
-      // Execute handler
-      const handlerResult = route.handler(httpReq, httpRes);
-      if (handlerResult && typeof handlerResult.then === 'function') {
-        await handlerResult;
-      }
+      // What comes after the middleware runs in the async context the last of
+      // them called next() in (utils/async-context), the error path included.
+      await inAsyncContext(httpReq, this.routeStream, this, httpReq, httpRes);
     } catch (error) {
-      await this.onStreamError(error, httpReq, httpRes);
+      await inAsyncContext(httpReq, this.onStreamError, this, error, httpReq, httpRes);
     } finally {
       // Release pooled objects
       if (httpReq.params && Object.keys(httpReq.params).length === 0) {
@@ -1107,6 +1052,74 @@ export class MoroHttp2Server {
       if (httpReq.query && Object.keys(httpReq.query).length === 0) {
         this.poolManager.releaseQuery(httpReq.query);
       }
+    }
+  }
+
+  // The routing of a request, once the global middleware has let it through:
+  // the unified router directly, then the direct route table and the 404
+  // behind it.
+  private async routeStream(httpReq: HttpRequest, httpRes: HttpResponse): Promise<void> {
+    const method = httpReq.method;
+
+    // Unified router direct dispatch
+    const routerHandler = this.routerHandler;
+    if (routerHandler) {
+      const handled = routerHandler(httpReq, httpRes);
+      if (handled) {
+        if (typeof (handled as any).then === 'function') {
+          if (await handled) return;
+        } else {
+          return;
+        }
+      }
+      if (httpRes.headersSent) return;
+    }
+
+    // Find matching route (path is always set after URL parsing)
+    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+    const route = this.findRoute(method || MoroHttp2Server.METHOD_GET, httpReq.path!);
+    if (!route) {
+      // The reply to a request nothing answered (unroutedStatus).
+      const status = unroutedStatus(method, httpReq.path);
+      if (status === 204) {
+        httpRes.statusCode = 204;
+        httpRes.setHeader('Allow', ALLOWED_METHODS);
+        httpRes.end();
+        return;
+      }
+      const body =
+        status === 501 ? NOT_IMPLEMENTED_BUFFER : MoroHttp2Server.RESPONSE_TEMPLATES.notFound;
+      httpRes.statusCode = status;
+      httpRes.setHeader('Content-Type', 'application/json; charset=utf-8');
+      httpRes.setHeader('Content-Length', body.length);
+      httpRes.end(body);
+      return;
+    }
+
+    // Extract path parameters
+    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+    const matches = httpReq.path!.match(route.pattern);
+    if (matches) {
+      httpReq.params = this.poolManager.acquireParams();
+      const paramNames = route.paramNames;
+      for (let i = 0; i < paramNames.length; i++) {
+        const paramName = paramNames[i];
+        const value = matches[i + 1];
+        if (paramName !== undefined && value !== undefined) {
+          httpReq.params[paramName] = value;
+        }
+      }
+    }
+
+    // Execute route middleware
+    if (route.middleware.length > 0) {
+      await this.executeMiddleware(route.middleware, httpReq, httpRes);
+    }
+
+    // Execute handler
+    const handlerResult = inAsyncContext(httpReq, route.handler, route, httpReq, httpRes);
+    if (handlerResult && typeof (handlerResult as any).then === 'function') {
+      await handlerResult;
     }
   }
 

@@ -1,6 +1,7 @@
 // Compression Middleware
 import { Middleware } from '../../../../types/http.js';
 import { CompressionCore, CompressionOptions } from './core.js';
+import { inSameContext } from '../../../http/utils/async-context.js';
 import {
   resolveCompressionSettings,
   type CompressionSettings,
@@ -49,7 +50,7 @@ export function createCompressionMiddleware(options: CompressionOptions = {}): M
         },
       });
 
-  return (req, res, next) => {
+  return inSameContext((req, res, next) => {
     const useCompression = (res as any)._useCompression;
     if (native !== undefined && typeof useCompression === 'function') {
       useCompression.call(res, native);
@@ -61,5 +62,5 @@ export function createCompressionMiddleware(options: CompressionOptions = {}): M
       core.wrapResponse(req, res);
     }
     next();
-  };
+  });
 }

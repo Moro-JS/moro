@@ -22,6 +22,7 @@ import {
   type ProxyTrust,
 } from './utils/trust-proxy.js';
 import { dispatchMiddleware, WAIT_FOR_NEXT } from './utils/middleware-dispatch.js';
+import { inAsyncContext, inOwnAsyncContext } from './utils/async-context.js';
 import { parseRawQueryString } from './utils/query-parser.js';
 import {
   attachmentDisposition,
@@ -1337,17 +1338,15 @@ export class MoroHttpServer {
       ...(limits?.maxHeaderSize && { maxHeaderSize: limits.maxHeaderSize }),
     };
 
+    const onRequest = inOwnAsyncContext(this.handleRequest.bind(this)) as any;
     if (options?.ssl) {
       // In-process HTTPS. The https ServerOptions extends the http one, so the
       // IncomingMessage/ServerResponse subclass injection carries over.
       const https = requireBuiltin('https') as typeof import('https');
-      this.server = https.createServer(
-        { ...serverOpts, ...options.ssl },
-        this.handleRequest.bind(this) as any
-      );
+      this.server = https.createServer({ ...serverOpts, ...options.ssl }, onRequest);
       this.logger.info('HTTPS server created (in-process TLS)', 'HttpServer');
     } else {
-      this.server = createServer(serverOpts, this.handleRequest.bind(this) as any);
+      this.server = createServer(serverOpts, onRequest);
     }
 
     // Configure body size limits from options
@@ -1636,6 +1635,18 @@ export class MoroHttpServer {
     }
 
     // FAST PATH - no promises unless the route handler itself is async
+    this.routeRequest(httpReq, httpRes, req);
+  }
+
+  // The routing of a request, once the global middleware has let it through:
+  // the unified router directly, with no middleware-chain promise wrapper, then
+  // the direct route table. Never throws; an async handler's failure reaches
+  // onRequestError as well.
+  private routeRequest(
+    httpReq: HttpRequest & MoroIncomingMessage,
+    httpRes: HttpResponse & MoroServerResponse,
+    req: IncomingMessage
+  ): void {
     try {
       const routerHandler = this.routerHandler;
       if (routerHandler) {
@@ -1716,23 +1727,11 @@ export class MoroHttpServer {
         return;
       }
 
-      // Unified router direct dispatch - no middleware-chain promise wrapper
-      const routerHandler = this.routerHandler;
-      if (routerHandler) {
-        const handled = routerHandler(httpReq, httpRes);
-        if (handled) {
-          if (typeof (handled as any).then === 'function') {
-            if (await handled) return;
-          } else {
-            return;
-          }
-        }
-        if (httpRes.headersSent) return;
-      }
-
-      this.dispatchLegacyRoute(httpReq, httpRes, req);
+      // What comes after the middleware runs in the async context the last of
+      // them called next() in (utils/async-context), the error path included.
+      inAsyncContext(httpReq, this.routeRequest, this, httpReq, httpRes, req);
     } catch (error) {
-      await this.onRequestError(error, httpReq, httpRes, req);
+      await inAsyncContext(httpReq, this.onRequestError, this, error, httpReq, httpRes, req);
     }
   }
 
@@ -1795,12 +1794,16 @@ export class MoroHttpServer {
     if (route.middleware.length > 0) {
       const mwResult = this.executeMiddleware(route.middleware, httpReq, httpRes);
       if (mwResult) {
-        mwResult.then(runHandler, error => void this.onRequestError(error, httpReq, httpRes, req));
+        mwResult.then(
+          () => inAsyncContext(httpReq, runHandler, undefined),
+          error =>
+            void inAsyncContext(httpReq, this.onRequestError, this, error, httpReq, httpRes, req)
+        );
         return;
       }
     }
 
-    runHandler();
+    inAsyncContext(httpReq, runHandler, undefined);
   }
 
   // Shared error handling for all request paths (sync throw, slow-path catch,

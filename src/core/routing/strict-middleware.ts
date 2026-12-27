@@ -15,6 +15,7 @@
 import { createFrameworkLogger } from '../logger/index.js';
 import type { HttpRequest, HttpResponse } from '../../types/http.js';
 import { clearRepresentationHeaders } from '../http/utils/response-headers.js';
+import { currentAsyncContext } from '../http/utils/async-context.js';
 
 const logger = createFrameworkLogger('Middleware');
 
@@ -169,11 +170,13 @@ export function strictMiddleware<T>(middleware: T, position: number, route?: str
     // response was sent, or the connection went away, while it was waited for
     let state = 0;
     let release: (() => void) | undefined;
+    let context: ReturnType<typeof currentAsyncContext> | undefined = undefined;
     const advance: NextFunction = err => {
       // Once the request was refused or answered, a next() has nothing to do
       if (state !== 0) return;
       state = 1;
-      next(err);
+      if (context === undefined) next(err);
+      else context.runInAsyncScope(next, undefined, err);
       if (release !== undefined) release();
     };
 
@@ -189,6 +192,10 @@ export function strictMiddleware<T>(middleware: T, position: number, route?: str
     }
 
     if (res.headersSent) return undefined;
+    // From here on next() is called by a plain callback, in whatever async
+    // context that runs: the request keeps the one the middleware left it in
+    // (http/utils/async-context)
+    context = currentAsyncContext();
     return waitForNext(
       req,
       res,

@@ -1,6 +1,7 @@
 // Body Size Limit Middleware
 import { Middleware } from '../../../../types/http.js';
 import { BodySizeCore, BodySizeOptions } from './core.js';
+import { inSameContext } from '../../../http/utils/async-context.js';
 
 /**
  * Create body size limit middleware
@@ -16,10 +17,10 @@ import { BodySizeCore, BodySizeOptions } from './core.js';
 export function createBodySizeMiddleware(options: BodySizeOptions = {}): Middleware {
   const core = new BodySizeCore(options);
 
-  return (req, res, next) => {
+  return inSameContext((req, res, next) => {
     if (!core.checkBodySize(req, res)) {
       return; // Request rejected
     }
     next();
-  };
+  });
 }

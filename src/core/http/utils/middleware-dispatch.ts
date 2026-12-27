@@ -13,7 +13,18 @@
 // synchronously) advances the chain in a plain loop with ZERO promise
 // allocations. A promise is only created when a middleware actually completes
 // asynchronously. Returns undefined when the whole chain ran synchronously.
+//
+// The context next() was called in is kept on the request (async-context.ts):
+// each middleware is called in it, and so is whatever the caller runs behind
+// the chain, through inAsyncContext().
 import type { HttpRequest, HttpResponse, Middleware } from '../../../types/http.js';
+import {
+  callInAsyncContext,
+  decidesAsyncContext,
+  holdAsyncContext,
+  keepAsyncContext,
+  keptAsyncContext,
+} from './async-context.js';
 
 // What a three-parameter middleware means when it returns having neither
 // called next() nor returned a promise. Every server waits for its next();
@@ -69,10 +80,13 @@ export function dispatchMiddleware(
     let settled = false;
     let settledError: any = undefined;
     let asyncResolve: ((err: any) => void) | undefined;
+    // Whether next() still says in which context the rest runs
+    let decides = decidesAsyncContext(mw);
 
     const next = (err?: any) => {
       if (settled) return;
       settled = true;
+      if (decides) keepAsyncContext(req);
       const error = err && err !== 'route' && err !== 'router' ? err : undefined;
       settledError = error;
       if (asyncResolve) asyncResolve(error);
@@ -80,7 +94,14 @@ export function dispatchMiddleware(
 
     let result: any;
     try {
-      result = isErrorHandler ? mw(activeError, req, res, next) : mw(req, res, next);
+      if (keptAsyncContext(req) === undefined) {
+        result = isErrorHandler ? mw(activeError, req, res, next) : mw(req, res, next);
+      } else {
+        const decided = () => settled;
+        result = isErrorHandler
+          ? callInAsyncContext(req, decided, mw, activeError, req, res, next)
+          : callInAsyncContext(req, decided, mw, req, res, next);
+      }
     } catch (err) {
       if (!settled) {
         settled = true;
@@ -117,10 +138,11 @@ export function dispatchMiddleware(
       // Sync-looking middleware that neither called next() nor returned a
       // promise: it will call next() later (e.g. from an event callback).
       // Fall back to a promise for the remainder of the chain.
+      decides = false;
       const resumeIndex = i;
       return new Promise<any>(resolve => {
         asyncResolve = resolve;
-      }).then(err => dispatchMiddleware(middleware, req, res, resumeIndex, err, onReturn));
+      }).then(err => resumeMiddleware(middleware, req, res, resumeIndex, err, onReturn));
     }
 
     // Async middleware: completion is next() OR promise settle, whichever
@@ -144,7 +166,7 @@ export function dispatchMiddleware(
           }
         }
       );
-    }).then(err => dispatchMiddleware(middleware, req, res, resumeIndex, err, onReturn));
+    }).then(err => resumeMiddleware(middleware, req, res, resumeIndex, err, onReturn));
   }
 
   // If an error is still unhandled after the chain, re-throw so the server's
@@ -152,4 +174,17 @@ export function dispatchMiddleware(
   if (activeError !== undefined) {
     throw activeError;
   }
+}
+
+// The rest of a chain that went asynchronous.
+function resumeMiddleware(
+  middleware: Middleware[],
+  req: HttpRequest,
+  res: HttpResponse,
+  startIndex: number,
+  error: any,
+  onReturn: number
+): void | Promise<void> {
+  holdAsyncContext(req);
+  return dispatchMiddleware(middleware, req, res, startIndex, error, onReturn);
 }
