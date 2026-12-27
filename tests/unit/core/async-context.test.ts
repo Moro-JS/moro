@@ -2,11 +2,13 @@
 // Unit - the async context kept for a request (http/utils/async-context). What
 // it does for middleware is in tests/integration/middleware-context.test.ts.
 import { describe, it, expect } from '@jest/globals';
-import { AsyncLocalStorage, createHook } from 'async_hooks';
+import { AsyncLocalStorage, AsyncResource, createHook } from 'async_hooks';
 import { setFlagsFromString } from 'v8';
 import { runInNewContext } from 'vm';
 import {
   callInAsyncContext,
+  contextApart,
+  currentAsyncContext,
   holdAsyncContext,
   inAsyncContext,
   keepAsyncContext,
@@ -73,6 +75,30 @@ describe('the async context kept for a request', () => {
     };
     expect(() => callInAsyncContext(req, () => false, throws)).toThrow('mine');
     expect(inAsyncContext(req, value, undefined)).toBe('thrown');
+  });
+
+  it('is its own for each of several requests in one callback', () => {
+    const seen: string[] = [];
+    // What each enters, if anything, and what it finds before
+    const handle = function (this: unknown, name?: string) {
+      seen.push(`${this}:${storage.getStore() ?? '-'}`);
+      if (name) storage.enterWith(name);
+    };
+    const names = [undefined, 'a', undefined, 'b', 'c', undefined, undefined];
+    const all = (outer: string) => {
+      seen.length = 0;
+      let first;
+      for (const name of names) {
+        const now = currentAsyncContext();
+        const apart = contextApart((first ??= now), now);
+        if (apart === undefined) handle.call('me', name);
+        else apart.runInAsyncScope(handle, 'me', name);
+      }
+      expect(seen).toEqual(names.map(() => `me:${outer}`));
+    };
+    // The callback comes with nothing, and with something
+    new AsyncResource('CALLBACK').runInAsyncScope(all, undefined, '-');
+    storage.run('outer', all, 'outer');
   });
 
   it('is reported as gone to tools that keep something for each async resource', async () => {

@@ -5,9 +5,13 @@
 - **`@morojs/engine` is required at 1.4.3 or a later 1.4.x** (it was 1.4.2 or later). It has the engine's half of the security fix: see its [release notes](https://github.com/Moro-JS/engine/releases/tag/v1.4.3).
 - docs: update gRPC and performance guides with recommendations for using 'engine'
 
+### Fixed
+
+- **`AsyncLocalStorage.run(value, next)` in a middleware now reaches the handler**, as in Express. Before, the value was gone once the middleware had returned, and so was one given to `enterWith()` after an `await`. The next middleware, the handler and the error handler all have it now, for `app.use()`, routers, routes and modules, on every server. The one exception is a `next()` that a plain callback calls later: see [Data for One Request](https://github.com/Moro-JS/moro/blob/main/docs/MIDDLEWARE_GUIDE.md#data-for-one-request-with-asynclocalstorage).
+
 ### Security
 
-- **A request could get another person's login**, in apps that store the user with `AsyncLocalStorage.enterWith()` and run on the native engine (the default). On Node.js 20 and 22, a request without a login got the user of the last request that had one, on the same worker, over any connection. On Node.js 24 and later, this only happened between requests that arrive together on one connection, such as several people's requests that a proxy sends over one HTTP/2 connection. Every request now has a context of its own. Apps that use `AsyncLocalStorage.run()` were not affected, and neither were MoroJS's own auth and sessions.
+- **A request could get another person's login**, in apps that store the user with `AsyncLocalStorage.enterWith()`. On Node.js 20 and 22, a request without a login got the user of an earlier request. On the native engine (the default) that was the last one on the same worker, over any connection. On Node's own server it was the last one on the same connection, which people share when a proxy keeps it open. On Node.js 24 and later, it only happened on the native engine, between requests that arrive together on one connection, such as several people's requests that a proxy sends over one HTTP/2 connection. Every request now has a context of its own, on both servers. Apps that use `AsyncLocalStorage.run()` were not affected, and neither were MoroJS's own auth and sessions.
 
 ### Upgrading
 

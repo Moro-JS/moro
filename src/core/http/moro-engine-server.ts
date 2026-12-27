@@ -67,6 +67,7 @@ import { dispatchMiddleware, WAIT_UNLESS_ANSWERED } from './utils/middleware-dis
 import {
   ASYNC_CONTEXT,
   callInAsyncContext,
+  contextApart,
   currentAsyncContext,
   holdAsyncContext,
   inAsyncContext,
@@ -2833,6 +2834,7 @@ export class MoroEngineServer {
     if (d === undefined || ctl === undefined || paths === undefined || getPath === undefined)
       return 0;
     let i = 0;
+    let first: AsyncResource | undefined;
     for (;;) {
       const reqId = d[3 * i] as number;
       const methodIdx = d[3 * i + 1] as number;
@@ -2844,7 +2846,11 @@ export class MoroEngineServer {
       // of the engine's callback for itself.)
       if (count === 1) this.dispatchOne(reqId, methodIdx, path);
       else {
-        currentAsyncContext().runInAsyncScope(this.dispatchOne, this, reqId, methodIdx, path);
+        const now = currentAsyncContext();
+        first ??= now;
+        const apart = contextApart(first, now);
+        if (apart === undefined) this.dispatchOne(reqId, methodIdx, path);
+        else apart.runInAsyncScope(this.dispatchOne, this, reqId, methodIdx, path);
       }
       const next = ctl[0] as number;
       if (next === i) return i + 1;

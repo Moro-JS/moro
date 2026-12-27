@@ -83,6 +83,27 @@ export function inOwnAsyncContext<Args extends unknown[]>(
   return (...args) => currentAsyncContext().runInAsyncScope(handle, undefined, ...args);
 }
 
+/** Whether no storage has a value in `context`. false where that does not show. */
+export function holdsNothing(context: AsyncResource): boolean {
+  return STORED !== undefined && (context as any)[STORED] === undefined;
+}
+
+/**
+ * For several requests that come in one callback: where to call the next one so
+ * that it does not see what those before it gave enterWith(). undefined: right
+ * here. `first` is the context the first one came in, `now` the current one.
+ *
+ * (A context of its own for every one would do as well, but a small HTTP/2
+ * request took an eighth more CPU then. So the ones that come after requests
+ * which left nothing are called as they are, and only what comes after one that
+ * did leave something is called in the context the first one came in. Where
+ * that does not show, each does get its own.)
+ */
+export function contextApart(first: AsyncResource, now: AsyncResource): AsyncResource | undefined {
+  if (STORED === undefined) return now;
+  return holdsNothing(now) ? undefined : first;
+}
+
 /**
  * The rest of the request runs in the context that is current now. (With none
  * kept so far it runs in the one the request came in, and a context that holds
@@ -90,13 +111,7 @@ export function inOwnAsyncContext<Args extends unknown[]>(
  */
 export function keepAsyncContext(req: object): void {
   const context = currentAsyncContext();
-  if (
-    (req as Carrier)[ASYNC_CONTEXT] === undefined &&
-    STORED !== undefined &&
-    (context as any)[STORED] === undefined
-  ) {
-    return;
-  }
+  if ((req as Carrier)[ASYNC_CONTEXT] === undefined && holdsNothing(context)) return;
   (req as Carrier)[ASYNC_CONTEXT] = context;
 }
 
