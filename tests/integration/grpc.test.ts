@@ -6,7 +6,11 @@ import * as path from 'path';
 import { createApp, grpcAuth, grpcRequireRole } from '../../src/index.js';
 import type { Moro } from '../../src/moro.js';
 import type { GrpcCall, GrpcClient } from '../../src/core/grpc/types.js';
-import { isPackageAvailable, resolveUserPackage } from '../../src/core/utilities/package-utils.js';
+import {
+  isPackageAvailable,
+  loadNativeEngine,
+  resolveUserPackage,
+} from '../../src/core/utilities/package-utils.js';
 import { MoroLogger } from '../../src/core/logger/index.js';
 import { fixture } from '../utils/tls-client.js';
 
@@ -375,242 +379,279 @@ describeOnTheWire('gRPC on the wire', () => {
     Inventory = grpc.loadPackageDefinition(definition).acme.inventory.v1.Inventory;
   });
 
-  describe('a plain grpc-js client calling a MoroJS server', () => {
-    let app: Moro;
-    let address: string;
-    let client: any;
-    const seen: Record<string, any> = {};
-    const order: string[] = [];
-    const users: Record<string, object> = {
-      'admin-token': { id: 1, roles: ['admin'] },
-      'user-token': { id: 2, roles: ['user'] },
-    };
+  // Every way MoroJS serves gRPC: the same services, handlers and clients, and
+  // the same answers whichever is configured
+  const engineHasGrpc = loadNativeEngine()?.capabilities?.grpc === true;
+  const waysToServe: Array<{
+    way: string;
+    server?: Record<string, unknown>;
+    grpc: { adapter?: string };
+    ownPort: boolean;
+    needsEngine?: boolean;
+  }> = [
+    { way: "adapter 'grpc-js'", grpc: {}, ownPort: true },
+    {
+      way: "adapter 'engine' on the app's port",
+      grpc: { adapter: 'engine' },
+      ownPort: false,
+      needsEngine: true,
+    },
+    {
+      way: "adapter 'engine' on a port of its own",
+      grpc: { adapter: 'engine' },
+      ownPort: true,
+    },
+    {
+      way: "adapter 'engine' on the Node.js HTTP/2 server",
+      server: { engine: 'node', http2: true },
+      grpc: { adapter: 'engine' },
+      ownPort: false,
+    },
+  ];
 
-    beforeAll(async () => {
-      const port = await freePort();
-      address = `127.0.0.1:${port}`;
-      app = await createApp({ logger: { level: 'error' } });
-      app.grpcInit({ port, host: '127.0.0.1' });
+  (describe as any).each(waysToServe.filter(({ needsEngine }) => !needsEngine || engineHasGrpc))(
+    'a plain grpc-js client calling a MoroJS server: $way',
+    (how: (typeof waysToServe)[number]) => {
+      let app: Moro;
+      let address: string;
+      let client: any;
+      const seen: Record<string, any> = {};
+      const order: string[] = [];
+      const users: Record<string, object> = {
+        'admin-token': { id: 1, roles: ['admin'] },
+        'user-token': { id: 2, roles: ['user'] },
+      };
 
-      const handlers = inventory(seen);
-      await app.grpcService(PROTO, 'Inventory', {
-        // Two middleware, then the handler
-        GetItem: [
-          async () => {
-            order.push('first');
-          },
-          async (_call: GrpcCall, _callback: Callback, next: () => Promise<void>) => {
-            order.push('second: before');
-            await next();
-            order.push('second: after');
-          },
-          async (call: GrpcCall, callback: Callback) => {
-            order.push('handler');
-            return handlers.getItem(call, callback);
-          },
-        ] as any,
-        ListItems: handlers.listItems,
-        ImportItems: [
-          grpcAuth({ verify: async token => users[token] ?? null }),
-          grpcRequireRole('admin'),
-          handlers.importItems,
-        ],
-        Adjust: handlers.adjust,
+      beforeAll(async () => {
+        const port = await freePort();
+        address = `127.0.0.1:${port}`;
+        app = await createApp({
+          logger: { level: 'error' },
+          ...(how.server ? { server: how.server as any } : {}),
+        });
+        app.grpcInit({ ...how.grpc, ...(how.ownPort ? { port, host: '127.0.0.1' } : {}) });
+
+        const handlers = inventory(seen);
+        await app.grpcService(PROTO, 'Inventory', {
+          // Two middleware, then the handler
+          GetItem: [
+            async () => {
+              order.push('first');
+            },
+            async (_call: GrpcCall, _callback: Callback, next: () => Promise<void>) => {
+              order.push('second: before');
+              await next();
+              order.push('second: after');
+            },
+            async (call: GrpcCall, callback: Callback) => {
+              order.push('handler');
+              return handlers.getItem(call, callback);
+            },
+          ] as any,
+          ListItems: handlers.listItems,
+          ImportItems: [
+            grpcAuth({ verify: async token => users[token] ?? null }),
+            grpcRequireRole('admin'),
+            handlers.importItems,
+          ],
+          Adjust: handlers.adjust,
+        });
+        if (how.ownPort) await app.startGrpc();
+        else await new Promise<void>(resolve => app.listen(port, '127.0.0.1', () => resolve()));
+
+        client = new Inventory(address, grpc.credentials.createInsecure());
       });
-      await app.startGrpc();
 
-      client = new Inventory(address, grpc.credentials.createInsecure());
-    });
+      afterAll(async () => {
+        client?.close();
+        await app?.stopGrpc();
+        await app?.close();
+      });
 
-    afterAll(async () => {
-      client?.close();
-      await app?.stopGrpc();
-      await app?.close();
-    });
+      it('registers the service with the methods of the .proto', () => {
+        expect(app.getGrpcServices()).toEqual([
+          { serviceName: 'Inventory', methods: ['GetItem', 'ListItems', 'ImportItems', 'Adjust'] },
+        ]);
+      });
 
-    it('registers the service with the methods of the .proto', () => {
-      expect(app.getGrpcServices()).toEqual([
-        { serviceName: 'Inventory', methods: ['GetItem', 'ListItems', 'ImportItems', 'Adjust'] },
-      ]);
-    });
-
-    messagesAndStreams(
-      () => client,
-      seen,
-      (method, request, metadata) =>
-        metadata ? unary(client, method, request, metadata) : unary(client, method, request)
-    );
-
-    it('puts protobuf in the response frame', async () => {
-      const identity = (bytes: Buffer) => bytes;
-      const Raw = grpc.makeGenericClientConstructor(
-        {
-          GetItem: {
-            path: '/acme.inventory.v1.Inventory/GetItem',
-            requestStream: false,
-            responseStream: false,
-            requestSerialize: Inventory.service.GetItem.requestSerialize,
-            requestDeserialize: identity,
-            responseSerialize: identity,
-            responseDeserialize: identity,
-          },
-        },
-        'Raw'
+      messagesAndStreams(
+        () => client,
+        seen,
+        (method, request, metadata) =>
+          metadata ? unary(client, method, request, metadata) : unary(client, method, request)
       );
-      const raw = new Raw(address, grpc.credentials.createInsecure());
-      const { error, response } = await unary(raw, 'GetItem', { id: 'w-1' });
-      raw.close();
 
-      expect(error).toBeNull();
-      expect(Buffer.isBuffer(response)).toBe(true);
-      // Field 1 (id), length-delimited, "w-1": 0a 03 77 2d 31
-      expect(response.subarray(0, 5).toString('hex')).toBe('0a03772d31');
-      expect(() => JSON.parse(response.toString())).toThrow();
-      expect(Inventory.service.GetItem.responseDeserialize(response)).toEqual(widget);
-    });
+      it('puts protobuf in the response frame', async () => {
+        const identity = (bytes: Buffer) => bytes;
+        const Raw = grpc.makeGenericClientConstructor(
+          {
+            GetItem: {
+              path: '/acme.inventory.v1.Inventory/GetItem',
+              requestStream: false,
+              responseStream: false,
+              requestSerialize: Inventory.service.GetItem.requestSerialize,
+              requestDeserialize: identity,
+              responseSerialize: identity,
+              responseDeserialize: identity,
+            },
+          },
+          'Raw'
+        );
+        const raw = new Raw(address, grpc.credentials.createInsecure());
+        const { error, response } = await unary(raw, 'GetItem', { id: 'w-1' });
+        raw.close();
 
-    it('runs a handler array in order: middleware, then the handler', async () => {
-      order.length = 0;
-      await unary(client, 'GetItem', { id: 'w-1' });
-      expect(order).toEqual(['first', 'second: before', 'handler', 'second: after']);
-    });
+        expect(error).toBeNull();
+        expect(Buffer.isBuffer(response)).toBe(true);
+        // Field 1 (id), length-delimited, "w-1": 0a 03 77 2d 31
+        expect(response.subarray(0, 5).toString('hex')).toBe('0a03772d31');
+        expect(() => JSON.parse(response.toString())).toThrow();
+        expect(Inventory.service.GetItem.responseDeserialize(response)).toEqual(widget);
+      });
 
-    it('answers a thrown error with INTERNAL, or with the gRPC code the error carries', async () => {
-      const plain = await unary(client, 'GetItem', { id: 'boom' });
-      expect(plain.error.code).toBe(grpc.status.INTERNAL);
-      expect(plain.error.details).toBe('database exploded');
+      it('runs a handler array in order: middleware, then the handler', async () => {
+        order.length = 0;
+        await unary(client, 'GetItem', { id: 'w-1' });
+        expect(order).toEqual(['first', 'second: before', 'handler', 'second: after']);
+      });
 
-      const coded = await unary(client, 'GetItem', { id: 'coded' });
-      expect(coded.error.code).toBe(grpc.status.RESOURCE_EXHAUSTED);
-      expect(coded.error.details).toBe('quota used up');
-      expect(coded.error.metadata.get('retry-after')).toEqual(['30']);
-    });
-
-    it('in production, keeps the text of an error the handler gave no status to itself, and logs it', async () => {
-      const environment = process.env.NODE_ENV;
-      const log = jest.spyOn(MoroLogger.prototype as any, 'log').mockImplementation(() => {});
-      process.env.NODE_ENV = 'production';
-      try {
+      it('answers a thrown error with INTERNAL, or with the gRPC code the error carries', async () => {
         const plain = await unary(client, 'GetItem', { id: 'boom' });
         expect(plain.error.code).toBe(grpc.status.INTERNAL);
-        expect(plain.error.details).toBe('Internal server error');
+        expect(plain.error.details).toBe('database exploded');
 
-        // The status is still picked from the text; the text stays here
-        const lost = await unary(client, 'GetItem', { id: 'lost' });
-        expect(lost.error.code).toBe(grpc.status.NOT_FOUND);
-        expect(lost.error.details).toBe('Not found');
-
-        const logged = log.mock.calls
-          .filter(call => call[0] === 'error')
-          .map(call => String(call[1]));
-        expect(logged).toEqual([
-          'gRPC call GetItem failed: database exploded',
-          'gRPC call GetItem failed: row not found in /var/lib/app/items.db',
-        ]);
-
-        // A status the handler chose is the handler speaking to the client
         const coded = await unary(client, 'GetItem', { id: 'coded' });
         expect(coded.error.code).toBe(grpc.status.RESOURCE_EXHAUSTED);
         expect(coded.error.details).toBe('quota used up');
         expect(coded.error.metadata.get('retry-after')).toEqual(['30']);
-        const missing = await unary(client, 'GetItem', { id: 'missing' });
-        expect(missing.error.details).toBe('Item missing not found');
+      });
 
+      it('in production, keeps the text of an error the handler gave no status to itself, and logs it', async () => {
+        const environment = process.env.NODE_ENV;
+        const log = jest.spyOn(MoroLogger.prototype as any, 'log').mockImplementation(() => {});
+        process.env.NODE_ENV = 'production';
+        try {
+          const plain = await unary(client, 'GetItem', { id: 'boom' });
+          expect(plain.error.code).toBe(grpc.status.INTERNAL);
+          expect(plain.error.details).toBe('Internal server error');
+
+          // The status is still picked from the text; the text stays here
+          const lost = await unary(client, 'GetItem', { id: 'lost' });
+          expect(lost.error.code).toBe(grpc.status.NOT_FOUND);
+          expect(lost.error.details).toBe('Not found');
+
+          const logged = log.mock.calls
+            .filter(call => call[0] === 'error')
+            .map(call => String(call[1]));
+          expect(logged).toEqual([
+            'gRPC call GetItem failed: database exploded',
+            'gRPC call GetItem failed: row not found in /var/lib/app/items.db',
+          ]);
+
+          // A status the handler chose is the handler speaking to the client
+          const coded = await unary(client, 'GetItem', { id: 'coded' });
+          expect(coded.error.code).toBe(grpc.status.RESOURCE_EXHAUSTED);
+          expect(coded.error.details).toBe('quota used up');
+          expect(coded.error.metadata.get('retry-after')).toEqual(['30']);
+          const missing = await unary(client, 'GetItem', { id: 'missing' });
+          expect(missing.error.details).toBe('Item missing not found');
+
+          const thrown = await drain(client.ListItems({ limit: -1 }));
+          expect(thrown.error.code).toBe(grpc.status.OUT_OF_RANGE);
+          expect(thrown.error.details).toBe('limit must not be negative');
+        } finally {
+          process.env.NODE_ENV = environment;
+          log.mockRestore();
+        }
+
+        // Outside production the text reaches the client, as it always did
+        const lost = await unary(client, 'GetItem', { id: 'lost' });
+        expect(lost.error.code).toBe(grpc.status.NOT_FOUND);
+        expect(lost.error.details).toBe('row not found in /var/lib/app/items.db');
+      });
+
+      it('ends a stream with the status of an error thrown or emitted by the handler', async () => {
         const thrown = await drain(client.ListItems({ limit: -1 }));
+        expect(thrown.items).toEqual([]);
         expect(thrown.error.code).toBe(grpc.status.OUT_OF_RANGE);
         expect(thrown.error.details).toBe('limit must not be negative');
-      } finally {
-        process.env.NODE_ENV = environment;
-        log.mockRestore();
-      }
 
-      // Outside production the text reaches the client, as it always did
-      const lost = await unary(client, 'GetItem', { id: 'lost' });
-      expect(lost.error.code).toBe(grpc.status.NOT_FOUND);
-      expect(lost.error.details).toBe('row not found in /var/lib/app/items.db');
-    });
-
-    it('ends a stream with the status of an error thrown or emitted by the handler', async () => {
-      const thrown = await drain(client.ListItems({ limit: -1 }));
-      expect(thrown.items).toEqual([]);
-      expect(thrown.error.code).toBe(grpc.status.OUT_OF_RANGE);
-      expect(thrown.error.details).toBe('limit must not be negative');
-
-      const stream = client.Adjust(metadataOf({ 'x-tenant': 't' }));
-      const drained = drain(stream);
-      stream.write({ id: 'bad', delta: '1' });
-      const emitted = await drained;
-      expect(emitted.error.code).toBe(grpc.status.FAILED_PRECONDITION);
-      expect(emitted.error.details).toBe('cannot adjust');
-    });
-
-    it('sends response metadata from the handler to the client', async () => {
-      const served = await new Promise((resolve, reject) => {
-        const call = client.GetItem({ id: 'headers' }, (error: any) => error && reject(error));
-        call.on('metadata', (metadata: any) => resolve(metadata.get('x-served-by')));
+        const stream = client.Adjust(metadataOf({ 'x-tenant': 't' }));
+        const drained = drain(stream);
+        stream.write({ id: 'bad', delta: '1' });
+        const emitted = await drained;
+        expect(emitted.error.code).toBe(grpc.status.FAILED_PRECONDITION);
+        expect(emitted.error.details).toBe('cannot adjust');
       });
-      expect(served).toEqual(['inventory-1']);
-    });
 
-    it('applies grpcAuth and grpcRequireRole placed before a handler', async () => {
-      const importAs = (token?: string) =>
-        new Promise<Answer>(resolve => {
-          const stream = client.ImportItems(
-            token ? metadataOf({ authorization: `Bearer ${token}` }) : new grpc.Metadata(),
-            (error: any, response: any) => resolve({ error, response })
-          );
-          stream.on('error', () => undefined);
-          stream.write(widget);
-          stream.end();
+      it('sends response metadata from the handler to the client', async () => {
+        const served = await new Promise((resolve, reject) => {
+          const call = client.GetItem({ id: 'headers' }, (error: any) => error && reject(error));
+          call.on('metadata', (metadata: any) => resolve(metadata.get('x-served-by')));
         });
+        expect(served).toEqual(['inventory-1']);
+      });
 
-      expect((await importAs()).error.code).toBe(grpc.status.UNAUTHENTICATED);
-      expect((await importAs('user-token')).error.code).toBe(grpc.status.PERMISSION_DENIED);
-      const admin = await importAs('admin-token');
-      expect(admin.error).toBeNull();
-      expect(admin.response.count).toBe(1);
-    });
+      it('applies grpcAuth and grpcRequireRole placed before a handler', async () => {
+        const importAs = (token?: string) =>
+          new Promise<Answer>(resolve => {
+            const stream = client.ImportItems(
+              token ? metadataOf({ authorization: `Bearer ${token}` }) : new grpc.Metadata(),
+              (error: any, response: any) => resolve({ error, response })
+            );
+            stream.on('error', () => undefined);
+            stream.write(widget);
+            stream.end();
+          });
 
-    it('answers a standard health probe', async () => {
-      const identity = (bytes: Buffer) => bytes;
-      const Health = grpc.makeGenericClientConstructor(
-        {
-          Check: {
-            path: '/grpc.health.v1.Health/Check',
-            requestStream: false,
-            responseStream: false,
-            // HealthCheckRequest { service: "x" } on the wire
-            requestSerialize: () => Buffer.from([0x0a, 0x01, 0x78]),
-            requestDeserialize: identity,
-            responseSerialize: identity,
-            responseDeserialize: identity,
+        expect((await importAs()).error.code).toBe(grpc.status.UNAUTHENTICATED);
+        expect((await importAs('user-token')).error.code).toBe(grpc.status.PERMISSION_DENIED);
+        const admin = await importAs('admin-token');
+        expect(admin.error).toBeNull();
+        expect(admin.response.count).toBe(1);
+      });
+
+      it('answers a standard health probe', async () => {
+        const identity = (bytes: Buffer) => bytes;
+        const Health = grpc.makeGenericClientConstructor(
+          {
+            Check: {
+              path: '/grpc.health.v1.Health/Check',
+              requestStream: false,
+              responseStream: false,
+              // HealthCheckRequest { service: "x" } on the wire
+              requestSerialize: () => Buffer.from([0x0a, 0x01, 0x78]),
+              requestDeserialize: identity,
+              responseSerialize: identity,
+              responseDeserialize: identity,
+            },
           },
-        },
-        'Health'
-      );
-      const probe = new Health(address, grpc.credentials.createInsecure());
-      const { error, response } = await unary(probe, 'Check', {});
-      probe.close();
+          'Health'
+        );
+        const probe = new Health(address, grpc.credentials.createInsecure());
+        const { error, response } = await unary(probe, 'Check', {});
+        probe.close();
 
-      expect(error).toBeNull();
-      // HealthCheckResponse { status: SERVING } on the wire
-      expect(response.toString('hex')).toBe('0801');
-    });
+        expect(error).toBeNull();
+        // HealthCheckResponse { status: SERVING } on the wire
+        expect(response.toString('hex')).toBe('0801');
+      });
 
-    it('counts the calls', async () => {
-      const before = app.getGrpcStats();
-      const callsBefore = before?.byMethod.GetItem?.calls ?? 0;
+      it('counts the calls', async () => {
+        const before = app.getGrpcStats();
+        const callsBefore = before?.byMethod.GetItem?.calls ?? 0;
 
-      await unary(client, 'GetItem', { id: 'w-1' });
-      await unary(client, 'GetItem', { id: 'boom' });
+        await unary(client, 'GetItem', { id: 'w-1' });
+        await unary(client, 'GetItem', { id: 'boom' });
 
-      const after = app.getGrpcStats();
-      expect(after?.totalCalls).toBe((before?.totalCalls ?? 0) + 2);
-      expect(after?.failedCalls).toBe((before?.failedCalls ?? 0) + 1);
-      expect(after?.byMethod.GetItem.calls).toBe(callsBefore + 2);
-      expect(after?.activeCalls).toBe(0);
-    });
-  });
+        const after = app.getGrpcStats();
+        expect(after?.totalCalls).toBe((before?.totalCalls ?? 0) + 2);
+        expect(after?.failedCalls).toBe((before?.failedCalls ?? 0) + 1);
+        expect(after?.byMethod.GetItem.calls).toBe(callsBefore + 2);
+        expect(after?.activeCalls).toBe(0);
+      });
+    }
+  );
 
   describe('a MoroJS client calling a plain grpc-js server', () => {
     let app: Moro;

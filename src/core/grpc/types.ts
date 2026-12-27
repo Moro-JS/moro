@@ -110,21 +110,41 @@ export interface GrpcCredentials {
  * gRPC server options
  */
 export interface GrpcOptions {
+  /** Default 50051. With `adapter: 'engine'`: the application's own port when left out. */
   port?: number;
+  /** Default '0.0.0.0'. Has a meaning with `port` only when the adapter is 'engine'. */
   host?: string;
-  adapter?: 'grpc-js' | 'grpc-web' | string;
+  /**
+   * What serves the calls. 'grpc-js' (default): the server of @grpc/grpc-js, on
+   * a port of its own, in the primary of a cluster. 'engine': MoroJS itself, on
+   * the application's port or one of its own, in every worker.
+   */
+  adapter?: 'grpc-js' | 'engine' | (string & {});
   protoPath?: string;
   protoFiles?: string[];
+  /** TLS for a port of gRPC's own. On the application's port it is `server.ssl`. */
   credentials?: GrpcCredentials;
+  /** Not implemented: it logs a warning. */
   enableReflection?: boolean;
+  /** Register grpc.health.v1.Health (default true). */
   enableHealthCheck?: boolean;
+  /** The longest message taken, in bytes (default 4 MB). Compressed ones are measured unpacked. */
   maxReceiveMessageLength?: number;
+  /** The longest message sent, in bytes (default 4 MB). */
   maxSendMessageLength?: number;
+  /** Calls one connection may have open at once (default 10,000 with 'engine', no limit with 'grpc-js'). */
   maxConcurrentCalls?: number;
+  /** Ask a client that has been silent for this long for a sign of life (default: never). */
   keepaliveTimeMs?: number;
+  /** How long to wait for it before the connection is closed (default 20 seconds). */
   keepaliveTimeoutMs?: number;
   keepalivePermitWithoutCalls?: boolean;
+  /** Send answers from 1 KB up gzipped to clients that take it ('engine' only; default off). */
   compression?: boolean;
+  /**
+   * Channel arguments of grpc-js. With 'engine', those about message lengths,
+   * concurrent streams, keepalive, connection age and the flow control window.
+   */
   channelOptions?: Record<string, any>;
 }
 

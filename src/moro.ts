@@ -87,6 +87,7 @@ import type {
   ServiceImplementation,
   GrpcClient,
   GrpcClientOptions,
+  ProtoLoadOptions,
 } from './core/grpc/types.js';
 // Built-in middleware integration
 // Mail System Integration (lazy loaded)
@@ -1705,6 +1706,9 @@ export class Moro extends EventEmitter {
       }
     };
 
+    const startWithGrpc = (): void | Promise<void> =>
+      this.grpcOnEngine ? this.serveGrpc().then(startServer) : startServer();
+
     // Ensure auto-discovery and WebSocket setup is complete before starting server.
     // Routes load after modules so DB/services/middleware set up during discovery
     // are available to route files.
@@ -1713,7 +1717,7 @@ export class Moro extends EventEmitter {
       this.processQueuedWebSocketRegistrations(),
     ])
       .then(
-        () => startServer(),
+        () => startWithGrpc(),
         initError => {
           // Initialization (auto-discovery / WebSocket setup) failed — this is
           // NOT the listen() call. Handle it here so a subsequent listen()
@@ -1729,7 +1733,7 @@ export class Moro extends EventEmitter {
             throw initError;
           }
           // A non-fatal init issue (e.g. auto-discovery) — start the server anyway.
-          startServer();
+          return startWithGrpc();
         }
       )
       .catch(error => {
@@ -3018,11 +3022,22 @@ export class Moro extends EventEmitter {
     this.startJobScheduler().catch(err => {
       this.logger.error(`Failed to start job scheduler: ${String(err)}`);
     });
-    if (this.grpcManager && !this.grpcStarted) {
+    // (With adapter: 'engine' it is the workers that serve gRPC: serveGrpc)
+    if (this.grpcManager && !this.grpcStarted && !this.grpcOnEngine) {
       this.startGrpc().catch(error => {
         logErrorLines(this.logger, 'Failed to start gRPC server', error, 'GRPC');
       });
     }
+  }
+
+  // gRPC with adapter: 'engine' is part of what listens: it is set up before
+  // the port is bound, and in every worker of a cluster. An application that
+  // asked for it and cannot have it does not start without.
+  private get grpcOnEngine(): boolean {
+    return this.grpcConfig?.adapter === 'engine';
+  }
+  private async serveGrpc(): Promise<void> {
+    if (this.grpcOnEngine && !this.grpcStarted) await this.startGrpc();
   }
 
   // One worker, either a worker_threads thread or a node:cluster process:
@@ -3229,7 +3244,19 @@ export class Moro extends EventEmitter {
       this.ensureAutoDiscoveryComplete().then(() => this.ensureRoutesLoaded()),
       this.processQueuedWebSocketRegistrations(),
     ])
-      .then(startWorkerListening)
+      .then(() => {
+        if (!this.grpcOnEngine) return startWorkerListening();
+        return this.serveGrpc().then(startWorkerListening, error => {
+          // (A port that is taken is that to the primary, whichever it is: it
+          // stops, where it would start a worker that died for another reason
+          // again and again)
+          const code = (error as any)?.code;
+          fatal(
+            code === 'EADDRINUSE' || code === 'EACCES' ? code : 'GRPC',
+            `could not serve gRPC: ${error instanceof Error ? error.message : error}`
+          );
+        });
+      })
       .catch(error => {
         const message = error instanceof Error ? error.message : String(error);
         const code = (error as any)?.code;
@@ -3568,7 +3595,11 @@ export class Moro extends EventEmitter {
               new Promise<void>(resolve => {
                 deadline = setTimeout(() => {
                   try {
-                    server?.closeAllConnections?.();
+                    if (typeof httpServer.closeAllConnections === 'function') {
+                      httpServer.closeAllConnections();
+                    } else {
+                      server?.closeAllConnections?.();
+                    }
                   } catch {
                     // best-effort force-close
                   }
@@ -4172,6 +4203,10 @@ export class Moro extends EventEmitter {
    *
    * @example
    * ```typescript
+   * // On the port of app.listen(), beside HTTP, in every worker
+   * app.grpcInit({ adapter: 'engine' });
+   *
+   * // With the server of @grpc/grpc-js, on a port of its own
    * app.grpcInit({
    *   port: 50051,
    *   host: '0.0.0.0',
@@ -4190,8 +4225,8 @@ export class Moro extends EventEmitter {
 
     // Store config for lazy initialization
     this.grpcConfig = {
-      port: 50051,
-      host: '0.0.0.0',
+      // (With adapter: 'engine', no port means the app's own)
+      ...(options.adapter === 'engine' ? {} : { port: 50051, host: '0.0.0.0' }),
       adapter: 'grpc-js',
       enableHealthCheck: true,
       enableReflection: false,
@@ -4222,7 +4257,11 @@ export class Moro extends EventEmitter {
         const { GrpcManager } = await import('./core/grpc/grpc-manager.js');
 
         // Create gRPC manager
-        this.grpcManager = new GrpcManager(this.grpcConfig);
+        this.grpcManager = new GrpcManager(this.grpcConfig, {
+          server: (this.coreFramework as any)?.httpServer,
+          reusePort: this.config.performance?.clustering?.enabled === true,
+          shutdownTimeout: this.shutdownSettings().timeout,
+        });
 
         // Initialize gRPC
         await this.grpcManager.initialize();
@@ -4255,12 +4294,17 @@ export class Moro extends EventEmitter {
    *   }
    * });
    * ```
+   *
+   * `protoOptions` go to `@grpc/proto-loader`: `includeDirs` for a file that
+   * imports others, and how messages are to come out of it (`longs`, `enums`,
+   * `keepCase`, ...).
    */
   async grpcService(
     protoPath: string,
     serviceName: string,
     implementation: ServiceImplementation,
-    packageName?: string
+    packageName?: string,
+    protoOptions?: ProtoLoadOptions
   ): Promise<void> {
     if (!this.grpcConfig && !this.grpcManager) {
       throw new Error(
@@ -4280,7 +4324,13 @@ export class Moro extends EventEmitter {
     }
 
     try {
-      await this.grpcManager.registerService(protoPath, serviceName, implementation, packageName);
+      await this.grpcManager.registerService(
+        protoPath,
+        serviceName,
+        implementation,
+        packageName,
+        protoOptions
+      );
 
       this.logger.info(`gRPC service registered: ${serviceName}`, 'GRPC');
     } catch (error) {

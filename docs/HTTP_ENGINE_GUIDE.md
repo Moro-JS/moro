@@ -46,6 +46,7 @@ if (stats) {
 | HTTP/1.1   | yes                            | keep-alive, pipelining, chunked bodies, limits and timeouts from `server.limits` / `server.timeouts`                                                 |
 | HTTP/2     | yes (`@morojs/engine` 1.1.19+) | `server.http2: true`; ALPN `h2` on TLS, prior knowledge on cleartext, HTTP/1.1 on the same port. See the [HTTP/2 Guide](./HTTP2_GUIDE.md)            |
 | HTTP/3     | yes (`@morojs/engine` 1.4.0+)  | `server.http3: true`, beside HTTPS on the UDP port of the same number. See [HTTP/3](#http3)                                                          |
+| gRPC       | yes (`@morojs/engine` 1.4.2+)  | `app.grpcInit({ adapter: 'engine' })`, on the HTTP port or one of its own. See the [gRPC Guide](./GRPC_GUIDE.md#served-by-morojs-itself)             |
 | TLS        | yes                            | `server.ssl`, one config for every backend. See the [Configuration Reference](./CONFIGURATION_REFERENCE.md)                                          |
 | WebSockets | yes                            | `app.websocket()`, once enabled with `websocket: { enabled: true }`; upgrades share the HTTP port. See [WebSocket Adapters](./WEBSOCKET-ADAPTERS.md) |
 | Clustering | yes                            | `performance.clustering`; worker threads in one process on macOS and Linux. Linux spreads connections over the workers; macOS sends them all to one  |

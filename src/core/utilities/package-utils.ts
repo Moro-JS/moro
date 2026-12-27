@@ -89,6 +89,9 @@ export interface EngineCapabilities {
    *  UDP port of the same number. False on the engine binary that uses Node's
    *  OpenSSL. */
   http3: boolean;
+  /** gRPC via options.grpc (engine >= 1.4.2): calls are told apart from other
+   *  requests, framed, and ended in trailers by the engine. */
+  grpc: boolean;
   /** WebSocket permessage-deflate via options.wsDeflate. */
   wsDeflate: boolean;
   /** responseTimeoutMs / responseBackpressureLimit / maxUriSize are parsed. */
@@ -171,6 +174,7 @@ const CAP_KEYS = [
   'tls',
   'http2',
   'http3',
+  'grpc',
   'wsDeflate',
   'responseLimits',
   'tlsPolicy',

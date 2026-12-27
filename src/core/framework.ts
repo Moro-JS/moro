@@ -1727,7 +1727,17 @@ export class Moro extends EventEmitter {
    * fallback reason when the native engine was requested but unavailable.
    */
   getServerKind(): ServerKind {
-    return { ...this.engineInfo };
+    const info = { ...this.engineInfo };
+    // gRPC on the app's port brings HTTP/2 with it
+    if (
+      this.usingEngine &&
+      info.protocols &&
+      !info.protocols.includes('h2') &&
+      (this.httpServer as MoroEngineServer).servesHttp2
+    ) {
+      info.protocols = [...info.protocols.slice(0, -1), 'h2', 'http/1.1'];
+    }
+    return info;
   }
 
   /**

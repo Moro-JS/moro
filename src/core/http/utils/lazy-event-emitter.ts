@@ -18,10 +18,31 @@ export class LazyEventEmitter {
     return this.on(event, listener);
   }
 
+  prependListener(event: string, listener: (...args: any[]) => void): this {
+    this.on(event, listener);
+    const listeners = this._events?.[event];
+    if (listeners && listeners.length > 1) listeners.unshift(listeners.pop() as typeof listener);
+    return this;
+  }
+
+  listeners(event: string): Array<(...args: any[]) => void> {
+    return (this._events?.[event] ?? []).map(l => (l as any)._original ?? l);
+  }
+
+  eventNames(): string[] {
+    const events = this._events;
+    return events === null ? [] : Object.keys(events).filter(name => events[name]?.length);
+  }
+
+  /** (There is no warning to raise the limit of.) */
+  setMaxListeners(_n: number): this {
+    return this;
+  }
+
   once(event: string, listener: (...args: any[]) => void): this {
     const wrapper = (...args: any[]) => {
       this.removeListener(event, wrapper);
-      listener(...args);
+      listener.apply(this, args);
     };
     (wrapper as any)._original = listener;
     return this.on(event, wrapper);
@@ -40,7 +61,7 @@ export class LazyEventEmitter {
       return false;
     }
     // Copy so listeners removing themselves (once) don't skip siblings
-    for (const listener of listeners.slice()) listener(...args);
+    for (const listener of listeners.slice()) listener.apply(this, args);
     return true;
   }
 

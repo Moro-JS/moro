@@ -110,7 +110,7 @@ Complete documentation for the MoroJS framework (v1.8.x).
 - ✅ **Events** - Enterprise-grade event system
 - ✅ **Worker Threads** - CPU-intensive task offloading to separate threads
 - ✅ **Message Queues** - Production-ready queue system (Memory, Bull, RabbitMQ, SQS, Kafka)
-- ✅ **gRPC** - Native gRPC support for microservices
+- ✅ **gRPC** - On the app's own port, in every worker, or on a port of its own ([setup](./GRPC_GUIDE.md#served-by-morojs-itself))
 - ✅ **HTTP/2** - Server push, stream prioritization, and multiplexing
 - ✅ **HTTP/3** - Over QUIC, beside HTTPS ([setup](./HTTP_ENGINE_GUIDE.md#http3))
 - ✅ **Middleware** - 18+ built-in middleware for security, performance, and features

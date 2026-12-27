@@ -17,6 +17,8 @@ import type {
 } from 'http2';
 import type { IncomingMessage, ServerResponse } from 'http';
 import type { Socket } from 'net';
+import { isGrpcRequest } from './utils/grpc-request.js';
+import { Http2Sessions } from './utils/http2-sessions.js';
 import { isMultipartMediaType } from './utils/body-type.js';
 import { ALLOWED_METHODS, NOT_IMPLEMENTED_BODY, unroutedStatus } from './utils/unrouted.js';
 import { promisify } from 'util';
@@ -718,6 +720,7 @@ export class MoroHttp2Server {
     // createApp() passes server.timeouts.idle, where unset means the default
     // and 0 disables; the 30s applies only when this class is constructed
     // without `limits`.
+    this.sessions = new Http2Sessions(this.server);
     this.server.setTimeout(
       options.limits?.timeouts?.idle ?? (options.limits ? DEFAULT_IDLE_TIMEOUT_MS : 30000)
     );
@@ -746,6 +749,10 @@ export class MoroHttp2Server {
     // always caught - a rejection escaping here becomes an unhandled rejection
     // that can crash the process.
     this.server.on('stream', (stream: ServerHttp2Stream, headers: IncomingHttpHeaders) => {
+      if (this.grpc !== undefined && isGrpcRequest(headers)) {
+        this.grpc.onStream(stream, headers);
+        return;
+      }
       void this.handleStream(stream, headers).catch(error => {
         this.logger.error('Unhandled HTTP/2 stream error', 'StreamError', {
           error: error instanceof Error ? error.message : String(error),
@@ -783,6 +790,21 @@ export class MoroHttp2Server {
     this.server.on('error', err => {
       this.logger.error('HTTP/2 server error', 'ServerError', { error: err.message });
     });
+  }
+
+  private readonly sessions: Http2Sessions;
+
+  // gRPC calls, where the application serves them on this port
+  private grpc?: {
+    readonly settings: { maxConcurrentStreams?: number; initialWindowSize?: number };
+    onStream(stream: ServerHttp2Stream, headers: IncomingHttpHeaders): void;
+    /** The server closes over the calls there still are. */
+    endAll(): void;
+  };
+  /** Serve gRPC beside HTTP: every request that is a call goes to `bridge`. */
+  enableGrpc(bridge: NonNullable<MoroHttp2Server['grpc']>): void {
+    this.grpc = bridge;
+    this.sessions.announce(bridge.settings);
   }
 
   // Configure server for maximum performance
@@ -1988,7 +2010,15 @@ export class MoroHttp2Server {
   close(): Promise<void> {
     return new Promise(resolve => {
       this.server.close(() => resolve());
+      this.sessions.close();
     });
+  }
+
+  /** What close() still waits for is cut off (the shutdown deadline). */
+  closeAllConnections(): void {
+    this.grpc?.endAll();
+    // (An answer given a moment ago has yet to be written)
+    setTimeout(() => this.sessions.destroy(), 20).unref();
   }
 
   forceCleanup(): void {

@@ -27,7 +27,7 @@ Build high-performance APIs with intelligent routing: declare what a route needs
 - **Enterprise Auth** - Built-in Better Auth with OAuth & RBAC
 - **Universal Validation** - Works with Zod, Joi, Yup, or Class Validator
 - **Message Queues** - Production-ready queues (Bull, RabbitMQ, SQS, Kafka)
-- **gRPC Support** - Native gRPC for high-performance microservices
+- **gRPC Support** - Served natively on the same port as HTTP and WebSocket, by every worker
 - **Multi-Runtime** - Deploy to Node.js, Edge, Lambda, or Workers
 - **Powerful CLI** - Scaffold projects, generate modules, generate deployment configs with one command
 - **Zero third-party dependencies** - lightweight core (just Moro's own native engine) with optional integrations

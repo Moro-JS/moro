@@ -6,6 +6,7 @@ Complete guide to gRPC support in MoroJS.
 
 - [Overview](#overview)
 - [Getting Started](#getting-started)
+- [Served by MoroJS itself](#served-by-morojs-itself)
 - [Service Definition](#service-definition)
 - [Server Implementation](#server-implementation)
 - [Client Usage](#client-usage)
@@ -25,6 +26,7 @@ Messages travel as standard protobuf: each method uses the serialisers that `@gr
 ### Features
 
 - **Proto-based Services** - Define services using Protocol Buffers
+- **One port for everything** - gRPC beside HTTP and WebSocket, in every worker of a cluster ([`adapter: 'engine'`](#served-by-morojs-itself))
 - **Streaming** - Unary, server streaming, client streaming, bidirectional
 - **Middleware** - Authentication, validation, logging
 - **Health Checks** - Built-in health check service
@@ -97,6 +99,88 @@ and either one removes the warning: set `host: '127.0.0.1'` to accept local conn
 set `credentials` to serve TLS (see [TLS/SSL](#tlsssl)). TLS encrypts the calls; to also decide
 who may connect, give `rootCerts` and `requireClientCert: true`, and only clients holding a
 certificate you issued are let in.
+
+---
+
+## Served by MoroJS itself
+
+There are two servers to choose from. `adapter: 'grpc-js'`, the default, is the one of the `@grpc/grpc-js` package. With `adapter: 'engine'` MoroJS answers the calls itself, and without a `port` it does so on the port the app listens on:
+
+```typescript
+app.grpcInit({ adapter: 'engine' });
+
+await app.grpcService('./proto/users.proto', 'UserService', {
+  GetUser: async (call, callback) => {
+    callback(null, await db.users.findById(call.request.id));
+  },
+});
+
+app.get('/users/:id', req => db.users.findById(req.params.id));
+
+app.listen(3000); // HTTP, WebSocket and gRPC on one port
+```
+
+Handlers, middleware, `.proto` files and clients are the same for both: a handler is given the same `call` and the same `callback`, and a client cannot tell which of the two it is talking to. What differs is around them:
+
+|                             | `adapter: 'grpc-js'` (default)                  | `adapter: 'engine'`                                                                                    |
+| --------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Port                        | One of its own (`port`, default 50051)          | The app's; or one of its own, when `port` is given                                                     |
+| TLS                         | `credentials`                                   | `server.ssl` on the app's port, `credentials` on a port of its own                                     |
+| In a cluster                | The primary answers every call                  | Every worker answers calls                                                                             |
+| Packages to install         | `@grpc/grpc-js` and `@grpc/proto-loader`        | `@grpc/proto-loader`                                                                                   |
+| Time for a small unary call | 22 µs                                           | 0.9 µs ([measured](./PERFORMANCE.md#grpc))                                                             |
+| `compression: true`         | No effect                                       | Answers from 1 KB up are sent gzipped to clients that accept it                                        |
+| `call.getAuthContext()`     | The client's certificate, when one was verified | `transportSecurityType: 'ssl'` when every client has to have a certificate; not the certificate itself |
+
+`@grpc/grpc-js` is still needed with `'engine'` where you use it yourself: for `app.createGrpcClient()`, `grpc.status` and `new grpc.Metadata()`. (`GrpcStatusCode` from `@morojs/moro` has the same codes.)
+
+**On the app's port.** gRPC runs over HTTP/2, which `app.grpcInit()` turns on for the app; HTTP/1.1 stays available on the same port. A request is a call when it is a `POST` with the content type `application/grpc`, and every other request goes to your routes as before. HTTP middleware (`app.use()`) and hooks do not run for calls: put what a call has to pass, such as authentication, into [gRPC middleware](#middleware).
+
+Options that say who may connect are not taken for granted: `credentials` or `host` without a `port`, and grpc-js server interceptors in `channelOptions`, are errors at start-up with this adapter. On the app's port, use `server.ssl` and the host given to `app.listen()`; what an interceptor did, a middleware can do.
+
+**What it runs on.** The [native engine](./HTTP_ENGINE_GUIDE.md), `@morojs/engine` 1.4.2 or later. Where the engine is not available for the platform or `server.engine` is `'node'`, the calls are served on Node's own HTTP/2 server instead, with the same results: on a port of its own always, and on the app's port when the app has `server: { http2: true }`.
+
+### Behind nginx
+
+nginx passes gRPC on with `grpc_pass`. On the app's port, send the paths of your services there (they begin with `/package.Service/`) and everything else to the same port as HTTP:
+
+```nginx
+server {
+  listen 443 ssl;
+  http2 on;
+  # ssl_certificate, ssl_certificate_key ...
+
+  location /user.UserService/ {
+    grpc_pass grpc://127.0.0.1:3000;
+  }
+  location / {
+    proxy_pass http://127.0.0.1:3000;
+  }
+}
+```
+
+nginx ends a call after 60 seconds without a message from the server; for streams that are silent for longer, raise `grpc_read_timeout` and `grpc_send_timeout`.
+
+### Connections
+
+A gRPC client opens one connection and keeps it, with all of its calls on it. These options say what it may do there:
+
+```typescript
+app.grpcInit({
+  adapter: 'engine',
+  maxConcurrentCalls: 10_000, // calls one connection may have open at once (the default)
+  keepaliveTimeMs: 60_000, // ask a silent client for a sign of life (default: never)
+  keepaliveTimeoutMs: 20_000, // and close the connection when none comes in this time
+  channelOptions: {
+    'grpc.max_connection_age_ms': 30 * 60_000, // have clients connect again every half hour
+    'grpc.max_connection_age_grace_ms': 60_000, // calls still open then have a minute to finish
+  },
+});
+```
+
+An age limit is worth having in a cluster, or with several servers behind a TCP load balancer: a client that never reconnects stays on the worker it first got, however busy that one is. `channelOptions` also takes `'grpc.keepalive_time_ms'`, `'grpc.keepalive_timeout_ms'`, `'grpc.max_concurrent_streams'`, `'grpc.max_receive_message_length'`, `'grpc.max_send_message_length'` and `'grpc-node.flow_control_window'`; an argument that has no effect here is named in a warning at start-up.
+
+On the app's port, `maxConcurrentCalls` and the options below it apply to its HTTP/2 connections as a whole, and `server.timeouts.idle` closes a connection nothing happens on, as it does for HTTP. A client connects again by itself when it has a call to make.
 
 ---
 
@@ -845,7 +929,8 @@ console.log('Available services:', services);
 ### Metrics
 
 ```typescript
-// Get gRPC metrics (null until the gRPC server has started)
+// Get gRPC metrics (null until the gRPC server has started; in a cluster,
+// each worker that answers calls counts its own)
 const stats = app.getGrpcStats();
 
 if (stats) {
@@ -964,14 +1049,18 @@ Configure gRPC server (synchronous, lazy initialization).
 
 **Parameters:**
 
-- `options.port` (number) - gRPC server port (default: 50051)
+- `options.port` (number) - gRPC server port (default: 50051; with `adapter: 'engine'`, the app's own port)
 - `options.host` (string) - Server host (default: '0.0.0.0'; a warning is logged when the server listens on an address other than loopback without `credentials`)
-- `options.adapter` (string) - gRPC adapter (`'grpc-js'`, the only one shipped)
+- `options.adapter` (string) - what serves the calls: `'grpc-js'` (default), the server of `@grpc/grpc-js`, or `'engine'`, MoroJS itself (see [Served by MoroJS itself](#served-by-morojs-itself))
 - `options.enableHealthCheck` (boolean) - Enable health check service (default: true)
 - `options.maxReceiveMessageLength` (number) - Max received message size in bytes (default: 4 MB)
 - `options.maxSendMessageLength` (number) - Max sent message size in bytes (default: 4 MB)
 - `options.credentials` - TLS credentials `{ privateKey, certChain, rootCerts, requireClientCert }` (PEM buffers); omit to listen in plaintext
-- `options.enableReflection`, `options.compression` - Accepted but not implemented: setting either logs a warning at start-up and has no effect
+- `options.maxConcurrentCalls` (number) - Calls one connection may have open at once (default: 10,000 with `'engine'`, no limit with `'grpc-js'`)
+- `options.keepaliveTimeMs`, `options.keepaliveTimeoutMs` (number) - Ask a client that has been silent for this long for a sign of life, and how long to wait for it (default: not asked; 20 seconds)
+- `options.channelOptions` (object) - grpc-js channel arguments; for the ones `'engine'` knows, see [Connections](#connections)
+- `options.compression` (boolean) - With `adapter: 'engine'`: send answers from 1 KB up gzipped to clients that accept it (default: off). With `'grpc-js'` it has no effect and logs a warning. Compressed requests are taken either way
+- `options.enableReflection` - Accepted but not implemented: setting it logs a warning at start-up and has no effect
 
 **Returns:** `this` (chainable)
 
@@ -988,7 +1077,7 @@ app.grpcInit({
 });
 ```
 
-### `app.grpcService(protoPath, serviceName, implementation, packageName?)`
+### `app.grpcService(protoPath, serviceName, implementation, packageName?, protoOptions?)`
 
 Register a gRPC service from a proto file.
 
@@ -998,6 +1087,7 @@ Register a gRPC service from a proto file.
 - `serviceName` (string) - Name of the service, with or without its package (`'UserService'` or `'user.UserService'`)
 - `implementation` (object) - Service method implementations, keyed by method name (`GetUser` or `getUser`)
 - `packageName` (string, optional) - Package name if not in proto. When the file defines a service of that name in more than one package, the package to take it from
+- `protoOptions` (object, optional) - Options for `@grpc/proto-loader`: `includeDirs`, the directories to look for imported files in, and how messages are made into objects (see [Proto Loading Errors](#proto-loading-errors) for the defaults)
 
 **Returns:** `Promise<void>`
 
@@ -1066,7 +1156,7 @@ Start the gRPC server manually. Called automatically by `app.listen()`.
 
 ### `app.stopGrpc()`
 
-Stop the gRPC server gracefully: it stops accepting new calls and waits for the calls in progress to finish, open streams included. `app.close()` calls it.
+Stop the gRPC server gracefully: it stops accepting new calls and waits for the calls in progress to finish, open streams included. `app.close()` calls it. With `adapter: 'engine'` on the app's own port the port stays open for HTTP, and new calls are answered `UNAVAILABLE` until `app.startGrpc()`. A call that is still open when a shutdown's time is up (`server.shutdown.timeout`) ends with `UNAVAILABLE`, which tells its client to try elsewhere.
 
 **Returns:** `Promise<void>`
 
@@ -1091,7 +1181,15 @@ nc -z localhost 50051 && echo "port open"
 
 ### Proto Loading Errors
 
-Verify proto file path and syntax. Proto files are loaded with these `@grpc/proto-loader` options, which `app.grpcService()` does not let you change (see [Messages in JavaScript](#messages-in-javascript) for what they mean for your handlers):
+Verify proto file path and syntax. A file that imports others needs the directories they are found in:
+
+```typescript
+await app.grpcService('./proto/orders.proto', 'OrderService', handlers, undefined, {
+  includeDirs: ['./proto', './vendor/googleapis'],
+});
+```
+
+Proto files are loaded with these `@grpc/proto-loader` options (see [Messages in JavaScript](#messages-in-javascript) for what they mean for your handlers); any of them can be given another value the same way:
 
 ```typescript
 const protoOptions = {

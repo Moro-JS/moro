@@ -182,6 +182,8 @@ What a route declares is ordered for you (rate limiting before auth, auth before
 
 gRPC is off until `app.grpcInit()` is called. Started with no options, the gRPC server listens on every interface (`host: '0.0.0.0'`, port `50051`) and without TLS, and logs a warning that says so. There are two ways out: `host: '127.0.0.1'` to accept local connections only, or `credentials` to serve TLS; with `rootCerts` and `requireClientCert: true`, only clients holding a certificate you issued can connect. See the [gRPC Guide](./GRPC_GUIDE.md#tlsssl).
 
+With `adapter: 'engine'` and no `port`, calls come in on the port the app listens on, with its address and its TLS (`server.ssl`), and no other port is opened. HTTP middleware and hooks, those that authenticate or limit requests among them, do not run for calls: attach [gRPC middleware](./GRPC_GUIDE.md#middleware) to the methods. The same limits hold for either adapter: a message is refused above 4 MB (`maxReceiveMessageLength`), measured after decompression.
+
 An error a handler throws is answered with its message unless `NODE_ENV=production` (see [below](#what-changes-in-production-mode)).
 
 ## Files found at start-up

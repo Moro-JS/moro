@@ -6,6 +6,7 @@ import { isPackageAvailable } from '../utilities/package-utils.js';
 import { logErrorLines } from '../utilities/log-error-lines.js';
 import { findServiceDefinition, qualifiedServiceName } from './grpc-adapter.js';
 import type { GrpcAdapter } from './grpc-adapter.js';
+import type { GrpcHost } from './adapters/engine-adapter.js';
 import type {
   GrpcOptions,
   ServiceImplementation,
@@ -32,11 +33,15 @@ export class GrpcManager {
   // Whether the caller set `compression` (the merged options always carry it)
   private compressionRequested: boolean;
 
-  constructor(options: GrpcOptions = {}) {
+  /** `host`: the application the calls are for; what the 'engine' adapter serves them on. */
+  constructor(
+    options: GrpcOptions = {},
+    private readonly host?: GrpcHost
+  ) {
     this.compressionRequested = options.compression !== undefined;
     this.options = {
-      port: 50051,
-      host: '0.0.0.0',
+      // (The engine adapter takes no port to mean the application's own)
+      ...(options.adapter === 'engine' ? {} : { port: 50051, host: '0.0.0.0' }),
       adapter: 'grpc-js',
       enableHealthCheck: true,
       enableReflection: false,
@@ -62,6 +67,9 @@ export class GrpcManager {
 
       if (adapterName === 'grpc-js') {
         await this.loadGrpcJsAdapter();
+      } else if (adapterName === 'engine') {
+        const { EngineGrpcAdapter } = await import('./adapters/engine-adapter.js');
+        this.adapter = new EngineGrpcAdapter(this.host ?? { server: undefined, reusePort: false });
       } else {
         throw new Error(`Unknown gRPC adapter: ${adapterName}`);
       }
@@ -70,8 +78,12 @@ export class GrpcManager {
         throw new Error('Failed to load gRPC adapter');
       }
 
-      // Initialize adapter
-      await this.adapter.initialize(this.options);
+      // Initialize adapter (`compression` as the caller has it: the default
+      // of the merged options was never in force)
+      await this.adapter.initialize({
+        ...this.options,
+        compression: this.compressionRequested && this.options.compression === true,
+      });
 
       // Enable optional features
       if (this.options.enableHealthCheck) {
@@ -85,7 +97,7 @@ export class GrpcManager {
         this.adapter.enableReflection();
       }
 
-      if (this.compressionRequested) {
+      if (this.compressionRequested && adapterName !== 'engine') {
         this.logger.warn(
           'gRPC option `compression` is not implemented and has no effect: message compression ' +
             'is left to @grpc/grpc-js defaults whatever value is set. To configure it, pass the ' +
@@ -163,10 +175,10 @@ export class GrpcManager {
       this.server = await this.adapter.start();
       this.isStarted = true;
 
-      const host = this.options.host || '0.0.0.0';
-      const port = this.options.port || 50051;
-
-      this.logger.info(`gRPC server started on ${host}:${port}`, 'Start');
+      if (this.options.port !== undefined) {
+        const host = this.options.host || '0.0.0.0';
+        this.logger.info(`gRPC server started on ${host}:${this.options.port}`, 'Start');
+      }
       this.logger.info(
         `Registered services: ${Array.from(this.services.keys()).join(', ')}`,
         'Start'

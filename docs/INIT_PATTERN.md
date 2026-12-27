@@ -87,7 +87,7 @@ Configure gRPC server.
 app.grpcInit({
   port: 50051,
   host: '0.0.0.0',
-  adapter: 'grpc-js',
+  adapter: 'grpc-js', // or 'engine': served by MoroJS itself, on the app's port without `port`
   enableHealthCheck: true,
 });
 

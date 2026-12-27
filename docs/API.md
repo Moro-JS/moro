@@ -2567,6 +2567,7 @@ MoroJS includes native gRPC support for building high-performance microservices.
 Features:
 
 - Proto-based service definitions, standard protobuf on the wire
+- Served on the app's own port, by every worker (`adapter: 'engine'`), or by `@grpc/grpc-js` on a port of its own
 - All call types (unary, streaming, bidirectional)
 - Middleware (auth, validation, logging)
 - Health checks
@@ -2602,6 +2603,11 @@ every interface; started that way it logs a warning. Pass
 `requireClientCert: true` to accept only clients with a certificate that CA signed, or set
 `host: '127.0.0.1'` for local connections only. See the
 [gRPC Guide](./GRPC_GUIDE.md#tlsssl).
+
+With `app.grpcInit({ adapter: 'engine' })` MoroJS serves the calls itself: on the port of
+`app.listen()`, beside the HTTP routes and with the same TLS, and in a cluster by every worker.
+Services and handlers are written the same way. See
+[Served by MoroJS itself](./GRPC_GUIDE.md#served-by-morojs-itself).
 
 ### Service Implementation
 

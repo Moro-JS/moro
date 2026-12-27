@@ -67,6 +67,11 @@ export class InflightRegistry<T> {
     return value;
   }
 
+  /** Every entry; the callback may remove any. */
+  forEach(fn: (value: T) => void): void {
+    for (const value of this.slots.slice()) if (value !== undefined) fn(value);
+  }
+
   clear(): void {
     this.slots = [];
     this.free = [];

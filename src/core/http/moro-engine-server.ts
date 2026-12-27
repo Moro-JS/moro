@@ -89,6 +89,27 @@ import {
 
 /** Engine method table - onRequest's methodIdx indexes into this */
 const METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS', 'OTHER'] as const;
+// A POST that is a gRPC call, on a server that was asked to tell them apart
+const METHOD_GRPC = 8;
+
+/** Where a server's gRPC calls go (MoroEngineServer.enableGrpc). */
+export interface EngineGrpcBridge {
+  /** The longest message taken from a client, in bytes */
+  readonly maxMessageSize: number;
+  /** HTTP/2 settings it brings along; what server.http2 says wins */
+  readonly http2: Record<string, number>;
+  /** Calls that are not over yet */
+  readonly active: number;
+  /** The native server the calls will come from, before it listens */
+  attach(serverId: number, secure: boolean): void;
+  onCall(reqId: number, path: string): void;
+  onReadable(reqId: number): void;
+  onWritable(reqId: number): void;
+  /** True when the request was a call */
+  onAborted(reqId: number): boolean;
+  /** The server closes over the calls there still are */
+  endAll(): void;
+}
 
 /**
  * A WebSocket bridge's check of an upgrade request, run before the engine
@@ -2134,6 +2155,11 @@ export class MoroEngineServer {
   // through and the engine found the handshake invalid: not probed again.
   private _upgradeRedispatch = -1;
 
+  // gRPC calls of this listener (enableGrpc). The engine tells them from other
+  // requests by itself, on HTTP/2 and HTTP/3 only, and hands them over with a
+  // method index of their own.
+  private _grpc?: EngineGrpcBridge;
+
   // Body size limits (bytes) - configured from server.bodySizeLimit/maxUploadSize
   private maxBodySize: number = 10 * 1024 * 1024;
   private maxUploadSize: number = 100 * 1024 * 1024;
@@ -2597,6 +2623,36 @@ export class MoroEngineServer {
     }
   }
 
+  /**
+   * Serve gRPC on this listener, beside HTTP: `bridge` is given every call. Has
+   * to come before listen(). HTTP/2 is turned on for it, with the defaults
+   * where the application has not set it up: gRPC is spoken over nothing older.
+   *
+   * What a native server takes is settled when it is made, which was when this
+   * object was: the one there is, which has served nothing yet, is given up for
+   * another.
+   */
+  enableGrpc(bridge: EngineGrpcBridge): void {
+    if (this.isListening) throw new Error('enableGrpc: the server is already listening');
+    if (this._capabilities?.grpc !== true) {
+      throw new Error('enableGrpc: this version of @morojs/engine has no gRPC (engine >= 1.4.2)');
+    }
+    this._grpc = bridge;
+    this._http2Settings ??= {};
+    if (!this.closed) {
+      this._engine.close(this.serverId);
+      this.closed = true;
+    }
+  }
+  /** Whether HTTP/2 is served beside HTTP/1.1. */
+  get servesHttp2(): boolean {
+    return this._http2Settings !== undefined && this._capabilities?.http2 === true;
+  }
+  /** Whether enableGrpc() can be used: the engine that is loaded has gRPC. */
+  get canServeGrpc(): boolean {
+    return this._capabilities?.grpc === true;
+  }
+
   // Register callbacks + limits with the native engine, returning the new
   // serverId. Called from the constructor and again by listen() after a
   // close() (the old native server is gone; a restart needs a fresh one).
@@ -2695,6 +2751,12 @@ export class MoroEngineServer {
         ...(this._http2Settings.settings ?? {}),
       };
     }
+    // gRPC (enableGrpc), with what it adds to the HTTP/2 settings: signs of
+    // life, how long a connection may last.
+    if (this._grpc) {
+      serveOptions.grpc = { maxMessageSize: this._grpc.maxMessageSize };
+      serveOptions.http2 = { ...this._grpc.http2, ...serveOptions.http2 };
+    }
     // HTTP/3: only an engine that has it is given the option, and only with
     // TLS (one without either refuses to start: it was asked for by name).
     if (caps?.http3 && caps.tls && this._ssl && this._http3) {
@@ -2732,7 +2794,10 @@ export class MoroEngineServer {
       onWsClose: (wsId: number, code: number) => this._wsBridge?.onClose(wsId, code),
     };
     if (this._batchOn) callbacks.onRequestBatch = (count: number) => this.onRequestBatch(count);
+    const grpc = this._grpc;
+    if (grpc) callbacks.onReadable = (reqId: number) => grpc.onReadable(reqId);
     const serverId: number = this._engine.serve(callbacks, serveOptions);
+    grpc?.attach(serverId, this.isSsl || Boolean(serveOptions.ssl));
     if (this._batchOn && this._getBatchBuffers) {
       const b = this._getBatchBuffers(serverId);
       this._batchDesc = b.descriptors;
@@ -3092,6 +3157,10 @@ export class MoroEngineServer {
   }
 
   private onRequest(reqId: number, methodIdx: number, path: string): void {
+    if (methodIdx === METHOD_GRPC && this._grpc !== undefined) {
+      this._grpc.onCall(reqId, path);
+      return;
+    }
     // WebSocket upgrade: when a WS bridge is registered and this is an upgrade
     // request, hand the connection to the engine's native WS path. The engine
     // sends the 101 handshake and drives onWsOpen/Message/Close.
@@ -3292,12 +3361,18 @@ export class MoroEngineServer {
   private onAborted(reqId: number): void {
     const httpRes = this.inflight.take(reqId);
     if (httpRes) httpRes._handleAbort();
+    else if (this._grpc?.onAborted(reqId)) return;
     else if (this._upgradesPending !== undefined) this._upgradesPending.delete(reqId);
   }
 
   private onWritable(reqId: number): void {
     const httpRes = this.inflight.get(reqId);
     if (httpRes) httpRes._handleWritable();
+    else this._grpc?.onWritable(reqId);
+  }
+  // Requests and calls that have yet to be answered
+  private get _underWay(): number {
+    return this.inflight.size + (this._grpc?.active ?? 0);
   }
 
   // The reply to a request no route and no middleware answered (unroutedStatus).
@@ -3828,6 +3903,9 @@ export class MoroEngineServer {
           if (timer) clearTimeout(timer);
           if (callback) callback();
         };
+        // Calls that are still open have a client that can try elsewhere, and
+        // is told so. (The engine would reset them: an internal error, to it.)
+        this._grpc?.endAll();
         try {
           if (waits) this._engine.close(this.serverId, done);
           else this._engine.close(this.serverId);
@@ -3849,12 +3927,12 @@ export class MoroEngineServer {
         }
       };
 
-      if (this.inflight.size === 0) {
+      if (this._underWay === 0) {
         finish();
         return;
       }
       const poll = setInterval(() => {
-        if (this.inflight.size === 0 || Date.now() >= deadline) {
+        if (this._underWay === 0 || Date.now() >= deadline) {
           clearInterval(poll);
           finish();
         }

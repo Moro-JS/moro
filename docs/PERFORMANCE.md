@@ -61,6 +61,24 @@ highly schema- and workload-dependent. Benchmark against your own schemas, and
 see the [MoroJS Benchmark repo](https://github.com/Moro-JS/benchmark) for the
 methodology used in the framework comparisons.
 
+### gRPC
+
+With [`adapter: 'engine'`](./GRPC_GUIDE.md#served-by-morojs-itself) the native
+engine puts a call's messages together, reads its deadline and frames its answer,
+and a unary call enters JavaScript once. Measured on one thread: a call with a few
+bytes each way (HttpArena's `GetSum`), 16 connections with 100 calls open on each,
+Linux in a virtual machine on an M2 Ultra:
+
+|                      | Calls per second | CPU per call |
+| -------------------- | ---------------- | ------------ |
+| `adapter: 'grpc-js'` | 46,000           | 22 µs        |
+| `adapter: 'engine'`  | 1,150,000        | 0.9 µs       |
+
+That is the cost of a call around your handler; what it is worth to you depends on
+what the handler does. In a cluster there is a second difference: with `'engine'`
+every worker answers calls, with `'grpc-js'` the primary answers them all, on one
+core however many there are.
+
 ### Runtime-Specific Performance
 
 Only the Node.js runtime has a single meaningful throughput number, because it
@@ -670,7 +688,8 @@ each binding the port with `SO_REUSEPORT`: shared binary and code pages
 with backoff. On Windows, with `engine: 'node'`, or with an older
 engine, the same config runs **worker processes** via `node:cluster` exactly
 as before. Either way the primary runs the job scheduler and the gRPC server
-once, and every worker loads auto-discovered modules and file-based routes,
+once (with [`adapter: 'engine'`](./GRPC_GUIDE.md#served-by-morojs-itself) every
+worker answers gRPC calls instead), and every worker loads auto-discovered modules and file-based routes,
 initialises GraphQL, and answers HTTP/WebSocket traffic.
 
 Two things to know about the thread transport: your entry script's module
