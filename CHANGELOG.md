@@ -1,3 +1,18 @@
+## [1.9.9] - 2026-12-27
+
+### Changed
+
+- **`@morojs/engine` is required at 1.4.3 or a later 1.4.x** (it was 1.4.2 or later). It has the engine's half of the security fix: see its [release notes](https://github.com/Moro-JS/engine/releases/tag/v1.4.3).
+- docs: update gRPC and performance guides with recommendations for using 'engine'
+
+### Security
+
+- **A request could get another person's login**, in apps that store the user with `AsyncLocalStorage.enterWith()` and run on the native engine (the default). On Node.js 20 and 22, a request without a login got the user of the last request that had one, on the same worker, over any connection. On Node.js 24 and later, this only happened between requests that arrive together on one connection, such as several people's requests that a proxy sends over one HTTP/2 connection. Every request now has a context of its own. Apps that use `AsyncLocalStorage.run()` were not affected, and neither were MoroJS's own auth and sessions.
+
+### Upgrading
+
+- Nothing to change in your app. If it, or a package it uses, calls `enterWith()`, update soon.
+
 ## [1.9.8] - 2026-12-27
 
 ### Added
