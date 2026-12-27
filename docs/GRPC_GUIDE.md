@@ -134,6 +134,8 @@ Handlers, middleware, `.proto` files and clients are the same for both: a handle
 
 `@grpc/grpc-js` is still needed with `'engine'` where you use it yourself: for `app.createGrpcClient()`, `grpc.status` and `new grpc.Metadata()`. (`GrpcStatusCode` from `@morojs/moro` has the same codes.)
 
+**Which one to use.** In production we recommend `adapter: 'engine'`, for new services and for existing ones that can switch. Calls come in on the app's port with its TLS, every worker of a cluster answers them, and they take a fraction of the CPU time. `'grpc-js'` is the default so that an update changes nothing for apps that use it today. Stay on it if you depend on grpc-js server interceptors, or on the client's certificate from `call.getAuthContext()`.
+
 **On the app's port.** gRPC runs over HTTP/2, which `app.grpcInit()` turns on for the app; HTTP/1.1 stays available on the same port. A request is a call when it is a `POST` with the content type `application/grpc`, and every other request goes to your routes as before. HTTP middleware (`app.use()`) and hooks do not run for calls: put what a call has to pass, such as authentication, into [gRPC middleware](#middleware).
 
 Options that say who may connect are not taken for granted: `credentials` or `host` without a `port`, and grpc-js server interceptors in `channelOptions`, are errors at start-up with this adapter. On the app's port, use `server.ssl` and the host given to `app.listen()`; what an interceptor did, a middleware can do.

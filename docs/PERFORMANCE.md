@@ -77,7 +77,8 @@ Linux in a virtual machine on an M2 Ultra:
 That is the cost of a call around your handler; what it is worth to you depends on
 what the handler does. In a cluster there is a second difference: with `'engine'`
 every worker answers calls, with `'grpc-js'` the primary answers them all, on one
-core however many there are.
+core however many there are. For production we recommend `'engine'`; the
+guide says when to stay on `'grpc-js'`.
 
 ### Runtime-Specific Performance
 
