@@ -282,17 +282,23 @@ describe('Response Helpers', () => {
 
   describe('Performance', () => {
     it('should be lightweight (just return objects)', () => {
-      const start = performance.now();
+      // The fastest of five rounds: a CI machine that is busy with something
+      // else for a moment slows some of them down, but not every one.
+      let fastest = Infinity;
 
-      for (let i = 0; i < 10000; i++) {
-        response.success({ id: i, name: 'Test' });
+      for (let round = 0; round < 5; round++) {
+        const start = performance.now();
+
+        for (let i = 0; i < 10000; i++) {
+          response.success({ id: i, name: 'Test' });
+        }
+
+        fastest = Math.min(fastest, performance.now() - start);
       }
 
-      const end = performance.now();
-      const duration = end - start;
-
-      // Should be very fast (< 10ms for 10k operations)
-      expect(duration).toBeLessThan(10);
+      // Takes less than 1ms on a laptop. The limit only has to catch a
+      // response helper that has started to do real work.
+      expect(fastest).toBeLessThan(50);
     });
 
     it('should create objects without unnecessary overhead', () => {
