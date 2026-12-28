@@ -8,7 +8,11 @@
 // HTTP/2 streams where there is no engine.
 
 import { Duplex, Readable, Writable } from 'stream';
-import { LazyEventEmitter } from '../../http/utils/lazy-event-emitter.js';
+import {
+  emitsEvents,
+  LazyEventEmitter,
+  type Listeners,
+} from '../../http/utils/lazy-event-emitter.js';
 import { GrpcStatusCode } from '../types.js';
 import { CallMetadata, isMetadata, linkMetadata, type MetadataLike } from './metadata.js';
 import type { CallRuntime, MethodRuntime } from './runtime.js';
@@ -85,11 +89,16 @@ const NOTHING = 0;
 const HEAD = 1;
 const ALL = 2;
 
+// (Its events are those of LazyEventEmitter: emitsEvents() below.)
+// eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging, @typescript-eslint/no-empty-object-type
+export interface CallState extends LazyEventEmitter {}
 /**
  * One call, from its request to its status. For a method with one message each
  * way it is also the object the handler is given.
  */
-export class CallState extends LazyEventEmitter {
+// eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging, no-redeclare
+export class CallState {
+  _events: Listeners | null = null;
   /** The request message. */
   request: any = undefined;
   private _cancelled = false;
@@ -114,9 +123,7 @@ export class CallState extends LazyEventEmitter {
     private readonly _head: unknown,
     private readonly _headAt: number,
     private readonly _headEnd: number
-  ) {
-    super();
-  }
+  ) {}
 
   // ---- what a handler can ask ----
 
@@ -146,13 +153,15 @@ export class CallState extends LazyEventEmitter {
 
   // For a call with one answer, which is its own emitter. An 'error' is how a
   // handler fails a call that it cannot, or would rather not, fail by callback.
-  override emit(event: string, ...args: any[]): boolean {
-    if (event !== 'error') return super.emit(event, ...args);
+  emit(event: string, ...args: any[]): boolean {
+    if (event !== 'error') return LazyEventEmitter.prototype.emit.call(this, event, ...args);
     this._answer(args[0] ?? new Error('Unknown Error'));
-    return this.listenerCount('error') > 0 && super.emit(event, ...args);
+    return (
+      this.listenerCount('error') > 0 && LazyEventEmitter.prototype.emit.call(this, event, ...args)
+    );
   }
-  override on(event: string, listener: (...args: any[]) => void): this {
-    super.on(event, listener);
+  on(event: string, listener: (...args: any[]) => void): this {
+    LazyEventEmitter.prototype.on.call(this, event, listener);
     // Answered already, with nobody listening until now: _settle() left it
     if (this._sent === ALL && !this._cancelled && !this._told) this._tell();
     return this;
@@ -336,6 +345,7 @@ export class CallState extends LazyEventEmitter {
     });
   }
 }
+emitsEvents(CallState);
 
 /**
  * The messages of a streamed request: cut out of what the wire has, and given to

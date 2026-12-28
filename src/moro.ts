@@ -55,7 +55,17 @@ import { createAppConfig, createAppConfigAsync, type AppConfig } from './core/co
 // Runtime System Integration
 import { RuntimeAdapter, RuntimeType, createRuntimeAdapter } from './core/runtime/index.js';
 import { runGlobalMiddleware } from './core/runtime/base-adapter.js';
-import { inAsyncContext } from './core/http/utils/async-context.js';
+import { MOUNTED, type Mounted } from './core/http/utils/middleware-dispatch.js';
+import {
+  behindReply,
+  goOn,
+  goOnKeeping,
+  keptContext,
+  markContext,
+  takeHeld,
+  trackContexts,
+  type Held,
+} from './core/http/utils/async-context.js';
 // Job System Integration
 import {
   JobScheduler,
@@ -93,6 +103,7 @@ import type {
 // Built-in middleware integration
 // Mail System Integration (lazy loaded)
 import type { MailConfig, MailOptions, MailResult } from './core/mail/types.js';
+import { answered } from './core/http/utils/answered.js';
 
 // Lazy imports for GraphQL to avoid crashes when not installed
 let GraphQLCore: any;
@@ -342,20 +353,32 @@ function mountAtPrefix(prefix: string, fn: (...args: any[]) => any): (...args: a
   const base = rooted.endsWith('/') ? rooted.slice(0, -1) : rooted;
   // '/' (and '') cover every path
   if (base === '') return fn;
-  const under = base + '/';
+  const end = base.length;
+  // Itself, or behind a slash. (The character is quick to look at: for most
+  // requests it is another one.)
   const covers = (path: unknown): boolean =>
-    typeof path === 'string' && (path === base || path.startsWith(under));
+    typeof path === 'string' &&
+    (path.length > end ? path.charCodeAt(end) === 47 && path.startsWith(base) : path === base);
+  const mounted: Mounted = { covers, middleware: fn };
 
+  // (The servers look at the path, and then call `fn` itself. What does not know of
+  // that, a wrapper around this one say, may call this one for any path.)
   if (fn.length >= 4) {
-    return function prefixedErrorMiddleware(err: any, req: any, res: any, next: any) {
-      if (covers(req.path)) return fn(err, req, res, next);
-      next(err);
-    };
+    return Object.assign(
+      function prefixedErrorMiddleware(err: any, req: any, res: any, next: any) {
+        if (covers(req.path)) return fn(err, req, res, next);
+        next(err);
+      },
+      { [MOUNTED]: mounted }
+    );
   }
-  return function prefixedMiddleware(req: any, res: any, next: any) {
-    if (covers(req.path)) return fn(req, res, next);
-    next();
-  };
+  return Object.assign(
+    function prefixedMiddleware(req: any, res: any, next: any) {
+      if (covers(req.path)) return fn(req, res, next);
+      next();
+    },
+    { [MOUNTED]: mounted }
+  );
 }
 
 // Route files are loaded for one app at a time (see Moro.loadRoutes): the end
@@ -1943,7 +1966,7 @@ export class Moro extends EventEmitter {
         });
       }
     }
-    if (res.headersSent) return;
+    if (answered(res)) return;
     // What a middleware had set described the body it meant to send
     clearRepresentationHeaders(res as any);
     const badRequest = statusCode === 400;
@@ -1964,6 +1987,9 @@ export class Moro extends EventEmitter {
       });
     });
 
+    // Requests do not see each other's AsyncLocalStorage values
+    trackContexts();
+
     // Create a unified request handler that works with the runtime adapter.
     // Lifecycle hooks run here so serverless runtimes (Lambda, Edge, Workers)
     // have parity with the long-running servers. Unlike those servers,
@@ -1977,17 +2003,11 @@ export class Moro extends EventEmitter {
     // It runs where the servers run it: after the request hooks, before the
     // documentation routes and the router.
     const httpServer = (this.coreFramework as any).httpServer;
+    // A hook that runs behind it sees what the middleware stored for the request
+    const hook = (res: HttpResponse, name: string, context: any) =>
+      goOn(res, undefined, hookManager.execute, hookManager, name, context);
     // What a request that got through it goes on to
     const route = async (req: HttpRequest, res: HttpResponse) => {
-      // Add documentation middleware first (if enabled)
-      try {
-        const docsMiddleware = this.documentation.getDocsMiddleware();
-        await docsMiddleware(req, res, () => {});
-        if (res.headersSent) return;
-      } catch {
-        // Documentation not enabled, that's fine
-      }
-
       // Try unified router first (handles all routes)
       const handled = await this.unifiedRouter.handleRequest(req, res);
       if (handled) return;
@@ -1998,6 +2018,8 @@ export class Moro extends EventEmitter {
       }
     };
     const handler = async (req: HttpRequest, res: HttpResponse) => {
+      markContext(res);
+      if (hookManager.hasHooks('response') && '_replied' in res) res._replied = null;
       try {
         if (hookManager.hasHooks('request')) {
           // A hook that answers the request itself (a rate limit's 429, a
@@ -2008,7 +2030,7 @@ export class Moro extends EventEmitter {
           // here, and only for an app that has a request hook at all.
           if ((res as any)._server === undefined) (res as any)._server = httpServer;
           await hookManager.execute('request', { request: req, response: res });
-          if (res.headersSent) return;
+          if (answered(res)) return;
         }
 
         const globalMiddleware: Middleware[] | undefined = httpServer?.globalMiddleware;
@@ -2019,24 +2041,34 @@ export class Moro extends EventEmitter {
           } catch (error) {
             if (hookManager.hasHooks('error')) {
               try {
-                await hookManager.execute('error', { request: req, response: res, error });
+                await hook(res, 'error', { request: req, response: res, error });
               } catch (hookError: any) {
                 this.logger.error(`Error hook error: ${hookError?.message || hookError}`, 'Hooks');
               }
             }
-            await inAsyncContext(req, this.answerGlobalMiddlewareError, this, error, req, res);
+            await goOn(res, undefined, this.answerGlobalMiddlewareError, this, error, req, res);
             return;
           }
           // A middleware answered the request itself (a guard, a preflight)
-          if (res.headersSent) return;
+          if (answered(res)) return;
         }
 
-        // (in the async context the last middleware called next() in)
-        await inAsyncContext(req, route, undefined, req, res);
+        // Add documentation middleware first (if enabled)
+        try {
+          const docsMiddleware = this.documentation.getDocsMiddleware();
+          await docsMiddleware(req, res, () => {});
+          if (answered(res)) return;
+        } catch {
+          // Documentation not enabled, that's fine
+        }
+
+        // (in the async context a middleware called next() in, if that was one
+        // of its own; the hooks below run in the one this leaves)
+        await goOnKeeping(res, undefined, route, req, res);
       } catch (error) {
         if (hookManager.hasHooks('error')) {
           try {
-            await hookManager.execute('error', { request: req, response: res, error });
+            await hook(res, 'error', { request: req, response: res, error });
           } catch (hookError: any) {
             this.logger.error(`Error hook error: ${hookError?.message || hookError}`, 'Hooks');
           }
@@ -2045,7 +2077,13 @@ export class Moro extends EventEmitter {
       } finally {
         if (hookManager.hasHooks('response')) {
           try {
-            await hookManager.execute('response', { request: req, response: res });
+            // (in the async context the response was given in, if that is one of this
+            // request, as on the servers)
+            const context = { request: req, response: res };
+            const replied: Held | null = (res as any)._replied;
+            await behindReply(res, replied ?? undefined, takeHeld(), () =>
+              hookManager.execute('response', context)
+            );
           } catch (hookError: any) {
             this.logger.error(`Response hook error: ${hookError?.message || hookError}`, 'Hooks');
           }
@@ -2123,7 +2161,7 @@ export class Moro extends EventEmitter {
 
       // Execute the handler
       const result = await handler(req, res);
-      if (result && !(res as any).headersSent) {
+      if (result && !answered(res)) {
         (res as any).json(result);
       }
     } catch (error) {
@@ -2557,13 +2595,14 @@ export class Moro extends EventEmitter {
       // The handler, and its return value as the reply
       const answer = async (req: any, res: any) => {
         const result = await handler(req, res);
-        if (result && !res.headersSent) {
+        if (result && !answered(res)) {
           res.json(result);
         }
       };
 
       // Create a wrapper handler that runs those phases and handles return values
       const wrappedHandler = async (req: any, res: any) => {
+        const entered = keptContext(res);
         try {
           // Enhance request with events property for direct routes
           req.events = this.eventBus;
@@ -2583,20 +2622,20 @@ export class Moro extends EventEmitter {
             } finally {
               if (slashForm) req.path = sentPath;
             }
-            if (res.headersSent) return;
+            if (answered(res)) return;
           }
 
           // Execute the actual handler
-          await inAsyncContext(req, answer, undefined, req, res);
+          await goOnKeeping(res, entered, answer, req, res);
         } catch (error) {
           // Route through user-registered error handler first, if any.
           if (this.errorHandler && !res.headersSent) {
             try {
-              const handlerResult = inAsyncContext(req, this.errorHandler, this, error, req, res);
+              const handlerResult = goOn(res, entered, this.errorHandler, this, error, req, res);
               if (handlerResult && typeof (handlerResult as any).then === 'function') {
                 await handlerResult;
               }
-              if (res.headersSent) return;
+              if (answered(res)) return;
             } catch (handlerErr) {
               this.logger.error('Error handler itself threw', 'RequestHandler', {
                 error: handlerErr instanceof Error ? handlerErr.message : String(handlerErr),
@@ -3971,7 +4010,7 @@ export class Moro extends EventEmitter {
       const req = context.request;
       const res = context.response;
       // Answered by a hook that ran before this one: nothing left to do
-      if (res.headersSent) return;
+      if (answered(res)) return;
 
       const wantsPlayground =
         enablePlayground && req.path === playgroundPath && req.method === 'GET';

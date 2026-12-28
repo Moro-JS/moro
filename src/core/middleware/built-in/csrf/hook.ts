@@ -3,6 +3,7 @@ import { MiddlewareInterface, HookContext } from '../../../../types/hooks.js';
 import { createFrameworkLogger } from '../../../logger/index.js';
 import { CSRFCore, passesCSRFCheck, type CSRFOptions } from './core.js';
 import { globalCORSAnswersPreflight } from '../cors/core.js';
+import { answered } from '../../../http/utils/answered.js';
 
 const logger = createFrameworkLogger('CSRFMiddleware');
 
@@ -45,7 +46,7 @@ export const csrf = (options: CSRFOptions = {}): MiddlewareInterface => ({
       const res = context.response as any;
 
       // Answered by a hook that ran before this one: nothing left to check
-      if (res.headersSent) return;
+      if (answered(res)) return;
 
       // Add CSRF token generation method
       req.csrfToken = () => csrfCore.attachToken(req, res);

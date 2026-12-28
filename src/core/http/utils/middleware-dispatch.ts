@@ -14,17 +14,23 @@
 // allocations. A promise is only created when a middleware actually completes
 // asynchronously. Returns undefined when the whole chain ran synchronously.
 //
-// The context next() was called in is kept on the request (async-context.ts):
-// each middleware is called in it, and so is whatever the caller runs behind
-// the chain, through inAsyncContext().
+// A next() that is called while its middleware runs says in which async context
+// the rest runs (async-context.ts). The caller goes on through goOn().
 import type { HttpRequest, HttpResponse, Middleware } from '../../../types/http.js';
 import {
-  callInAsyncContext,
-  decidesAsyncContext,
-  holdAsyncContext,
-  keepAsyncContext,
-  keptAsyncContext,
+  contextAfterWaiting,
+  contextBefore,
+  decidesContext,
+  goOnIn,
+  handedOver,
+  handOver,
+  heldAtNext,
+  keepFromNext,
+  keptSince,
+  type AsyncContext,
+  type Held,
 } from './async-context.js';
+import { answered, answeredForError, answeredForGood, goesOn } from './answered.js';
 
 // What a three-parameter middleware means when it returns having neither
 // called next() nor returned a promise. Every server waits for its next();
@@ -42,16 +48,139 @@ export const ADVANCE_ON_RETURN = 1;
  */
 export const WAIT_UNLESS_ANSWERED = 2;
 
+/** On a middleware that is for some paths only (app.use('/admin', fn)). */
+export const MOUNTED = Symbol('moro.mounted');
+export interface Mounted {
+  /** Whether it is for this path. Where it is not, it is passed over. */
+  covers(path: unknown): boolean;
+  /** What to call where it is */
+  middleware: (...args: any[]) => any;
+}
+
+// What there is to know of each middleware in a list, found out once and kept with
+// the list. (V8 makes a call into C++ of every look at the length of a function,
+// which for a small request was 2% of all there is to do.)
+interface Link {
+  /** It, as it is in the list */
+  readonly entry: unknown;
+  readonly call: (...args: any[]) => any;
+  readonly covers: ((path: unknown) => boolean) | undefined;
+  readonly isErrorHandler: boolean;
+  readonly decides: boolean;
+}
+const LINKS = Symbol('moro.links');
+
+function linkOf(entry: any): Link {
+  const mounted: Mounted | undefined = entry[MOUNTED];
+  const call = mounted === undefined ? entry : mounted.middleware;
+  return {
+    entry,
+    call,
+    covers: mounted?.covers,
+    isErrorHandler: call.length >= 4,
+    decides: decidesContext(call),
+  };
+}
+
+function linksOf(middleware: Middleware[]): Link[] {
+  const known: Link[] | undefined = (middleware as any)[LINKS];
+  if (known !== undefined && known.length === middleware.length) return known;
+  return ((middleware as any)[LINKS] = middleware.map(linkOf));
+}
+
+/**
+ * What a middleware has thrown, or has rejected its promise with. It has failed
+ * without an error as well (`return Promise.reject()`): it must not look like one
+ * that lets the request go on.
+ */
+export function failureOf(error: unknown): unknown {
+  return error === undefined ? new Error('A middleware has failed without an error') : error;
+}
+
+/**
+ * Whether a value handed to next() is an error that must abort the chain.
+ * Follows the standard (req, res, next) contract: any truthy argument is an
+ * error, except the 'route' / 'router' skip tokens, which carry no error and
+ * simply advance here. A falsy argument (next(), next(null), next(undefined))
+ * is a plain advance, so next can still be passed as a Node-style callback.
+ */
+export function isNextError(err: unknown): boolean {
+  return !!err && err !== 'route' && err !== 'router';
+}
+
+/**
+ * One middleware being called: what has come of it so far. (One object, instead of
+ * variables its next() shares with who calls it: each of those costs, as there may
+ * be ten of them for a request.)
+ */
+export class Step {
+  settled = false;
+  error: any = undefined;
+  /** Who waits for it */
+  resolve: ((error: any) => void) | undefined = undefined;
+  /** What was held as next() was called, if it was while the middleware ran */
+  atNext: Held = undefined;
+
+  /** What is held before it (contextBefore) */
+  readonly before: Held;
+
+  /** `kept`: the context it is called in, if it is not called directly */
+  constructor(
+    public decides: boolean,
+    kept: AsyncContext | undefined
+  ) {
+    this.before = decides ? contextBefore(kept) : undefined;
+  }
+
+  settle(error: any): void {
+    if (this.settled) return;
+    this.settled = true;
+    this.error = error;
+    if (this.resolve !== undefined) this.resolve(error);
+  }
+
+  next(err: any, res: object): void {
+    if (this.settled) return;
+    goesOn(res);
+    if (this.decides) this.atNext = heldAtNext();
+    this.settle(isNextError(err) ? err : undefined);
+  }
+
+  /** It has returned, or thrown. `direct`: it was called directly. */
+  returned(res: object, direct: boolean): void {
+    this.decides = false; // (next() has no say any more)
+    if (direct && this.atNext !== undefined) keepFromNext(res, this.before, this.atNext);
+  }
+}
+/** Whether a middleware has returned one. (Most return nothing: that is asked first.) */
+export function isPromise(result: any): result is PromiseLike<unknown> {
+  return result !== undefined && result !== null && typeof result.then === 'function';
+}
+
+/**
+ * Resolved once `step` is settled: by its next(), by who called the middleware, or as
+ * `result` settles, the promise that has returned.
+ */
+export function settledLater(step: Step, result: PromiseLike<unknown> | undefined): Promise<void> {
+  return new Promise<void>(resolve => {
+    step.resolve = () => resolve();
+    result?.then(
+      () => step.settle(undefined),
+      (error: unknown) => step.settle(failureOf(error))
+    );
+  });
+}
+
+export const nextOf = (step: Step, res: object) => (err?: any) => step.next(err, res);
+export const atNextOf = (step: Step) => () => step.atNext;
+
 /**
  * Run `middleware` from `startIndex`, with `initialError` active when given.
  * `onReturn` is one of the three constants above; an error middleware is
  * never moved past (ADVANCE_ON_RETURN applies to three-parameter middleware).
  *
- * What next() is called with follows the standard (req, res, next) contract,
- * the same one route-level middleware follows: any truthy argument is an
- * error, except the 'route' / 'router' skip tokens; a falsy one (next(),
- * next(null)) is a plain advance, so next can be handed to a Node-style
- * callback API.
+ * What next() is called with is an error or not as for route-level middleware
+ * (isNextError).
  */
 export function dispatchMiddleware(
   middleware: Middleware[],
@@ -59,114 +188,64 @@ export function dispatchMiddleware(
   res: HttpResponse,
   startIndex: number,
   initialError: any,
-  onReturn: number
+  onReturn: number,
+  /** The async context what runs now is in, as far as it was kept */
+  entered?: AsyncContext
 ): void | Promise<void> {
-  const len = middleware.length;
+  const links = linksOf(middleware);
   let activeError: any = initialError;
-  let i = startIndex;
 
-  while (i < len) {
-    if (res.headersSent) return;
+  for (let i = startIndex; i < links.length; i++) {
+    if (activeError === undefined ? answered(res) : answeredForError(res)) return;
 
-    const mw = middleware[i] as any;
-    i++;
-    const isErrorHandler = mw.length >= 4;
+    // Another one has been kept: by the middleware before, say
+    const kept = keptSince(res, entered);
+    if (kept !== undefined) {
+      return goOnIn(res, kept, dispatchMiddleware, middleware, req, res, i, activeError, onReturn);
+    }
+
+    let link = links[i] as Link;
+    if (link.entry !== middleware[i]) link = links[i] = linkOf(middleware[i]);
+    const { call, covers, isErrorHandler, decides } = link;
 
     // Non-error middleware is skipped while an error is active; error middleware
     // is skipped while no error is active. Matches Express semantics.
-    if (activeError !== undefined && !isErrorHandler) continue;
-    if (activeError === undefined && isErrorHandler) continue;
+    if (isErrorHandler === (activeError === undefined)) continue;
+    if (covers !== undefined && !covers(req.path)) continue;
 
-    let settled = false;
-    let settledError: any = undefined;
-    let asyncResolve: ((err: any) => void) | undefined;
-    // Whether next() still says in which context the rest runs
-    let decides = decidesAsyncContext(mw);
-
-    const next = (err?: any) => {
-      if (settled) return;
-      settled = true;
-      if (decides) keepAsyncContext(req);
-      const error = err && err !== 'route' && err !== 'router' ? err : undefined;
-      settledError = error;
-      if (asyncResolve) asyncResolve(error);
-    };
-
+    const step = new Step(decides, undefined);
+    const next = nextOf(step, res);
     let result: any;
     try {
-      if (keptAsyncContext(req) === undefined) {
-        result = isErrorHandler ? mw(activeError, req, res, next) : mw(req, res, next);
-      } else {
-        const decided = () => settled;
-        result = isErrorHandler
-          ? callInAsyncContext(req, decided, mw, activeError, req, res, next)
-          : callInAsyncContext(req, decided, mw, req, res, next);
-      }
+      result = isErrorHandler ? call(activeError, req, res, next) : call(req, res, next);
     } catch (err) {
-      if (!settled) {
-        settled = true;
-        settledError = err;
-      }
+      step.settle(failureOf(err));
     }
+    step.returned(res, true);
 
-    const isThenable = result && typeof result.then === 'function';
-
-    if (settled) {
+    if (step.settled) {
       // Completed synchronously (next() called sync, or threw sync).
       // Matches the old behavior: a still-pending returned promise no longer
       // gates the chain once next() has been called; swallow late rejections.
-      if (isThenable) {
-        (result as Promise<void>).then(undefined, () => {});
-      }
-      activeError = settledError;
+      if (isPromise(result)) result.then(undefined, () => {});
+      activeError = step.error;
       continue;
     }
 
-    if (!isThenable) {
+    const later = isPromise(result) ? result : undefined;
+    if (later === undefined) {
       if (onReturn === ADVANCE_ON_RETURN && !isErrorHandler) {
         // Treated as done. A next() it calls later finds the chain already
         // past it and does nothing.
-        settled = true;
+        step.settled = true;
         continue;
       }
-      if (onReturn === WAIT_UNLESS_ANSWERED && res.headersSent) {
-        // Terminal middleware (Express style): it answered the request and
-        // deliberately never calls next(). The chain is finished - skip
-        // allocating a promise that nothing would ever settle.
-        return;
-      }
-      // Sync-looking middleware that neither called next() nor returned a
-      // promise: it will call next() later (e.g. from an event callback).
-      // Fall back to a promise for the remainder of the chain.
-      decides = false;
-      const resumeIndex = i;
-      return new Promise<any>(resolve => {
-        asyncResolve = resolve;
-      }).then(err => resumeMiddleware(middleware, req, res, resumeIndex, err, onReturn));
+      // Terminal middleware (Express style): it answered the request and
+      // deliberately never calls next(). The chain is finished - skip
+      // allocating a promise that nothing would ever settle.
+      if (onReturn === WAIT_UNLESS_ANSWERED && answeredForGood(res)) return;
     }
-
-    // Async middleware: completion is next() OR promise settle, whichever
-    // happens first (same semantics as the previous implementation).
-    const resumeIndex = i;
-    return new Promise<any>(resolve => {
-      asyncResolve = resolve;
-      // A rejection is an error whatever its reason; only next()'s argument
-      // goes through the contract above.
-      (result as Promise<void>).then(
-        () => {
-          if (!settled) {
-            settled = true;
-            resolve(undefined);
-          }
-        },
-        (err: any) => {
-          if (!settled) {
-            settled = true;
-            resolve(err);
-          }
-        }
-      );
-    }).then(err => resumeMiddleware(middleware, req, res, resumeIndex, err, onReturn));
+    return waitFor(step, later, middleware, req, res, i + 1, onReturn, entered);
   }
 
   // If an error is still unhandled after the chain, re-throw so the server's
@@ -176,15 +255,35 @@ export function dispatchMiddleware(
   }
 }
 
-// The rest of a chain that went asynchronous.
-function resumeMiddleware(
+// The rest of a chain, behind a middleware that has yet to be done: `result` is the
+// promise it has returned. Then it is done with next() or as that settles,
+// whichever happens first. Without one it will call next() later (from an event
+// callback, say).
+function waitFor(
+  step: Step,
+  result: PromiseLike<unknown> | undefined,
   middleware: Middleware[],
   req: HttpRequest,
   res: HttpResponse,
-  startIndex: number,
-  error: any,
-  onReturn: number
-): void | Promise<void> {
-  holdAsyncContext(req);
-  return dispatchMiddleware(middleware, req, res, startIndex, error, onReturn);
+  resumeIndex: number,
+  onReturn: number,
+  entered: AsyncContext | undefined
+): Promise<void> {
+  const own = contextAfterWaiting();
+  return new Promise<any>(resolve => {
+    step.resolve = resolve;
+    // (A rejection is an error whatever its reason; only what next() is given goes
+    // through the contract above.)
+    result?.then(
+      () => step.settle(undefined),
+      (err: any) => step.settle(failureOf(err))
+    );
+  }).then(err => {
+    const held = handOver(res, entered, own);
+    try {
+      return dispatchMiddleware(middleware, req, res, resumeIndex, err, onReturn, entered);
+    } finally {
+      handedOver(res, entered, held);
+    }
+  });
 }

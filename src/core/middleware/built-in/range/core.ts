@@ -5,6 +5,7 @@ import { randomBytes } from 'crypto';
 import { createFrameworkLogger } from '../../../logger/index.js';
 import { assertRoot, locateFile, type DotfilePolicy } from '../../../http/utils/file-send.js';
 import { contentTypeForFile } from '../../../http/utils/mime-types.js';
+import { answering } from '../../../http/utils/answered.js';
 
 const logger = createFrameworkLogger('RangeMiddleware');
 
@@ -91,8 +92,10 @@ export class RangeCore {
   }
 
   addRangeMethod(req: HttpRequest, res: HttpResponse): void {
-    (res as any).sendRange = (filePath: string, statsOrOptions?: any) =>
-      this.sendRange(req, res, filePath, statsOrOptions);
+    (res as any).sendRange = (filePath: string, statsOrOptions?: any) => {
+      answering(res);
+      return this.sendRange(req, res, filePath, statsOrOptions);
+    };
   }
 
   /**

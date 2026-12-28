@@ -35,6 +35,7 @@ import type { MiddlewareManager } from '../middleware/index.js';
 import { rateLimit, csp, session, csrf } from '../middleware/built-in/index.js';
 import type { HelmetOptions } from '../middleware/built-in/helmet/index.js';
 import { createFrameworkLogger } from '../logger/index.js';
+import { answered } from '../http/utils/answered.js';
 
 const logger = createFrameworkLogger('ConfiguredMiddleware');
 
@@ -123,8 +124,8 @@ function runFrom(fns: HookFunction[], context: HookContext, from: number): void 
       const rest = i + 1;
       return Promise.resolve(result).then(() => {
         // A hook that answered the request ends the run
-        const response = context.response as { headersSent?: boolean } | undefined;
-        if (rest < fns.length && !(response && response.headersSent)) {
+        const { response } = context;
+        if (rest < fns.length && !(response && answered(response))) {
           return runFrom(fns, context, rest);
         }
         return undefined;
@@ -231,8 +232,7 @@ export function installConfiguredMiddleware(
       if (entry.request === undefined) create(entry);
       if (entry.failure !== undefined) throw entry.failure;
       // A request an earlier hook has already answered goes no further
-      const response = context.response as { headersSent?: boolean } | undefined;
-      if (response && response.headersSent) return undefined;
+      if (context.response && answered(context.response)) return undefined;
       if (entry.observe !== undefined) entry.observe(context);
       return runFrom(entry.request as HookFunction[], context, 0);
     };

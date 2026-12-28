@@ -1,5 +1,6 @@
 // Helmet Hook Integration
 import { HelmetCore, HelmetOptions } from './core.js';
+import { answered } from '../../../http/utils/answered.js';
 
 export function registerHelmetHooks(hookManager: any, options: HelmetOptions = {}): void {
   const core = new HelmetCore(options);
@@ -7,7 +8,7 @@ export function registerHelmetHooks(hookManager: any, options: HelmetOptions = {
   hookManager.on('request', async (context: any) => {
     const { request, response } = context;
     // A request that has already been answered is finished
-    if (!request || !response || response.headersSent) return;
+    if (!request || !response || answered(response)) return;
 
     core.applyHeaders(request, response);
   });

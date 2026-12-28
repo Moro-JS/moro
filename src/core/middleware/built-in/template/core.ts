@@ -3,6 +3,7 @@ import { HttpRequest, HttpResponse } from '../../../../types/http.js';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { createFrameworkLogger } from '../../../logger/index.js';
+import { answering } from '../../../http/utils/answered.js';
 
 const logger = createFrameworkLogger('TemplateMiddleware');
 
@@ -298,6 +299,7 @@ export class TemplateCore {
 
   addRenderMethod(req: HttpRequest, res: HttpResponse): void {
     res.render = async (template: string, data: any = {}) => {
+      answering(res);
       try {
         const templatePath = path.join(this.views, `${template}.html`);
 

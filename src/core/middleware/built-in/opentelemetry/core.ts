@@ -465,10 +465,10 @@ export class OpenTelemetryCore {
   }
 
   // The AsyncLocalStorage context manager (the SDK's default on Node) keeps its
-  // store in the current async context, and what comes after this middleware
-  // runs in the context its next() is called in (http/utils/async-context):
-  // entering the store makes the span current for the rest of this request and
-  // for every async continuation it spawns - route middleware, handlers,
+  // store in the current async context, and the rest of the request goes on in
+  // the context this middleware leaves (http/utils/async-context): entering the
+  // store makes the span current for the rest of this request and for every
+  // async continuation it spawns - route middleware, handlers,
   // instrumented database and HTTP clients. The store is deliberately not
   // exited at the end: that runs from the response's own events, on another
   // resource. begin() recognises a Moro context left over from an earlier

@@ -5,6 +5,7 @@ import { CacheAdapter, CacheOptions, CachedResponse } from '../../../../types/ca
 import { createFrameworkLogger } from '../../../logger/index.js';
 import { createCacheAdapter } from '../cache/adapters/cache/index.js';
 import { authorityOf } from './core.js';
+import { answered, ours } from '../../../http/utils/answered.js';
 
 const hashOnce: ((algorithm: string, data: string, encoding: 'base64url') => string) | undefined =
   typeof (crypto as any).hash === 'function' ? (crypto as any).hash : undefined;
@@ -439,7 +440,7 @@ const createCacheHook = (
       const req = context.request as any;
       const res = context.response as any;
       // Answered by a hook that ran before this one: nothing left to do
-      if (res && res.headersSent) return;
+      if (res && answered(res)) return;
 
       // Only cache GET requests by default
       if (req.method !== 'GET') {
@@ -583,22 +584,22 @@ const createCacheHook = (
         };
 
         // Override response methods
-        res.json = function (data: any) {
+        res.json = ours(function (this: any, data: any) {
           void cacheResponse(data, 'application/json', true);
           return originalJson.call(this, data);
-        };
+        });
 
-        res.send = function (data: any) {
+        res.send = ours(function (this: any, data: any) {
           void cacheResponse(data);
           return originalSend.call(this, data);
-        };
+        });
 
-        res.end = function (data?: any) {
+        res.end = ours(function (this: any, data?: any) {
           if (data) {
             void cacheResponse(data);
           }
           return originalEnd.call(this, data);
-        };
+        });
       }
 
       // Add cache control methods
@@ -707,26 +708,26 @@ const createCacheHook = (
         };
 
         // Override response methods
-        res.json = function (data: any) {
+        res.json = ours(function (this: any, data: any) {
           const content = JSON.stringify(data);
           if (!handleHttpCaching(content, 'application/json')) {
             return originalJson.call(this, data);
           }
-        };
+        });
 
-        res.send = function (data: any) {
+        res.send = ours(function (this: any, data: any) {
           const content = typeof data === 'string' ? data : JSON.stringify(data);
           if (!handleHttpCaching(content)) {
             return originalSend.call(this, data);
           }
-        };
+        });
 
-        res.end = function (data?: any) {
+        res.end = ours(function (this: any, data?: any) {
           if (data && typeof data === 'string') {
             handleHttpCaching(data);
           }
           return originalEnd.call(this, data);
-        };
+        });
 
         // Add convenience methods
         res.setCacheHeaders = (

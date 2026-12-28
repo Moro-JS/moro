@@ -2,6 +2,7 @@
 import { MiddlewareInterface, HookContext } from '../../../../types/hooks.js';
 import { createFrameworkLogger } from '../../../logger/index.js';
 import { SessionCore, type SessionOptions } from './core.js';
+import { answered } from '../../../http/utils/answered.js';
 
 const logger = createFrameworkLogger('SessionMiddleware');
 
@@ -45,7 +46,7 @@ export const session = (options: SessionOptions = {}): MiddlewareInterface => ({
       const res = context.response as any;
       // Answered by a hook that ran before this one: the request is given no
       // session (nothing is read from the store, no cookie is set)
-      if (res.headersSent) return;
+      if (answered(res)) return;
 
       // Get session ID from cookie, verifying its signature when one is used
       const sessionId = sessionCore.readSessionId(req);

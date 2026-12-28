@@ -2,6 +2,7 @@
 import { MiddlewareInterface, HookContext } from '../../../../types/hooks.js';
 import { createFrameworkLogger } from '../../../logger/index.js';
 import { CSPCore, type CSPOptions } from './core.js';
+import { answered } from '../../../http/utils/answered.js';
 
 const logger = createFrameworkLogger('CSPMiddleware');
 
@@ -45,7 +46,7 @@ export const csp = (options: CSPOptions = {}): MiddlewareInterface => ({
       const res = context.response as any;
       // Answered by a hook that ran before this one: a response that has been
       // sent takes no more headers
-      if (res.headersSent) return;
+      if (answered(res)) return;
 
       const nonce = cspCore.applyCSP(res);
 

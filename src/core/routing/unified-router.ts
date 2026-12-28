@@ -20,13 +20,18 @@ import { ValidationSchema } from '../validation/schema-interface.js';
 import { MethodRadixRouter } from './radix-tree.js';
 import { startsLikeJson } from '../http/utils/body-sniff.js';
 import {
-  callInAsyncContext,
-  decidesAsyncContext,
-  holdAsyncContext,
-  inAsyncContext,
-  keepAsyncContext,
-  keptAsyncContext,
+  contextAfterWaiting,
+  decidesContext,
+  goOn,
+  goOnIn,
+  handedOver,
+  handOver,
+  inSameContext,
+  keptContext,
+  keptSince,
+  type AsyncContext,
 } from '../http/utils/async-context.js';
+import { isPromise, nextOf, Step } from '../http/utils/middleware-dispatch.js';
 import { useAppConfig } from '../config/config-manager.js';
 import { isStrictMiddlewareEnabled, strictRouteMiddleware } from './strict-middleware.js';
 import type { AppConfig } from '../../types/config.js';
@@ -34,6 +39,9 @@ import {
   clearRepresentationHeaders,
   destroyUnfinishedResponse,
 } from '../http/utils/response-headers.js';
+import { answered, answeredForError, answeredForGood } from '../http/utils/answered.js';
+
+export { isNextError } from '../http/utils/middleware-dispatch.js';
 
 const logger = createFrameworkLogger('UnifiedRouter');
 
@@ -293,9 +301,22 @@ export function compileStaticRoute(schema: Partial<RouteSchema>, body: StaticBod
   return schema as RouteSchema;
 }
 
-// Canonical uppercase methods - lets dispatch skip toUpperCase for the
-// interned method strings every adapter hands over
-const UPPERCASE_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS']);
+// The method in upper case, as every adapter hands it over already. (Compared one
+// after the other, which for GET takes a tenth of what looking it up in a Set does.)
+function upperCase<Method extends string | undefined>(method: Method): Method {
+  switch (method) {
+    case 'GET':
+    case 'POST':
+    case 'PUT':
+    case 'DELETE':
+    case 'PATCH':
+    case 'HEAD':
+    case 'OPTIONS':
+      return method;
+    default:
+      return method?.toUpperCase() as Method;
+  }
+}
 
 // Internal route representation
 interface InternalRoute {
@@ -525,7 +546,7 @@ type AuthValidator = (req: HttpRequest) => unknown;
 // The answer to a request the route's auth validator turned down: 401 when
 // nobody is signed in and the route says sign-in is required, 403 otherwise.
 function denyByAuthValidator(auth: AuthConfig, req: HttpRequest, res: HttpResponse): void {
-  if (res.headersSent) return;
+  if (answered(res)) return;
   const signedIn =
     req.auth?.isAuthenticated === true || (req.user !== undefined && req.user !== null);
   if (!signedIn && auth.required === true) {
@@ -753,15 +774,17 @@ export function warnUncalledGuards(middleware: unknown, where: string): void {
   }
 }
 
-/**
- * Whether a value handed to next() is an error that must abort the chain.
- * Follows the standard (req, res, next) contract: any truthy argument is an
- * error, except the 'route' / 'router' skip tokens, which carry no error and
- * simply advance here. A falsy argument (next(), next(null), next(undefined))
- * is a plain advance, so next can still be passed as a Node-style callback.
- */
-export function isNextError(err: unknown): boolean {
-  return !!err && err !== 'route' && err !== 'router';
+// The promise of a middleware that has yet to be done: with next(), or as `result`
+// settles, which it has returned. (Settled without next(), the chain goes on where
+// the middleware left it.)
+function doneLater(step: Step, result: Promise<unknown> | undefined): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    step.resolve = error => (error === undefined ? resolve() : reject(error));
+    result?.then(() => {
+      step.settled = true;
+      resolve();
+    }, reject);
+  });
 }
 
 // The promise a phase is waiting on, or undefined when the value it got back
@@ -790,8 +813,9 @@ export class UnifiedRouter {
   // Method -> path -> route. A Map (not a plain object) so the per-request
   // lookup keyed by a non-constant method string stays a monomorphic Map.get
   // instead of a megamorphic keyed object load.
+  private readonly staticGets = new Map<string, InternalRoute>(); // (most requests)
   private staticRoutesByMethod = new Map<string, Map<string, InternalRoute>>([
-    ['GET', new Map<string, InternalRoute>()],
+    ['GET', this.staticGets],
     ['POST', new Map<string, InternalRoute>()],
     ['PUT', new Map<string, InternalRoute>()],
     ['DELETE', new Map<string, InternalRoute>()],
@@ -898,13 +922,14 @@ export class UnifiedRouter {
       );
     }
 
+    answeredForError(res); // (lets go of a stream that has brought nothing)
     if (!this.errorHandler || res.headersSent) return false;
     try {
       const result = this.errorHandler(err, req, res);
       if (result && typeof (result as any).then === 'function') {
         await result;
       }
-      return res.headersSent;
+      return answered(res);
     } catch (handlerErr) {
       logger.error('Error handler itself threw', 'Execution', {
         error: handlerErr instanceof Error ? handlerErr.message : String(handlerErr),
@@ -1409,12 +1434,7 @@ export class UnifiedRouter {
   handleRequest(req: HttpRequest, res: HttpResponse): Promise<boolean> | boolean {
     this.stats.requestCount++;
 
-    // Adapters hand over interned uppercase method strings - the Set probe
-    // skips a per-request toUpperCase call (and its scan) in the common case
-    const rawMethod = req.method;
-    const method = (
-      rawMethod && UPPERCASE_METHODS.has(rawMethod) ? rawMethod : rawMethod?.toUpperCase()
-    ) as HttpMethod;
+    const method = upperCase(req.method) as HttpMethod;
     const path = req.path;
 
     const handled = this.dispatch(method, path, req, res);
@@ -1444,8 +1464,9 @@ export class UnifiedRouter {
     req: HttpRequest,
     res: HttpResponse
   ): Promise<boolean> | boolean | null {
+    const entered = keptContext(res);
     // FAST PATH 1: Try static route Map lookup first (fastest possible - no string concat)
-    const methodMap = this.staticRoutesByMethod.get(method);
+    const methodMap = method === 'GET' ? this.staticGets : this.staticRoutesByMethod.get(method);
     if (methodMap) {
       const staticRoute = methodMap.get(path);
 
@@ -1459,30 +1480,15 @@ export class UnifiedRouter {
             const result = staticRoute.handler(req, res);
 
             if (result && typeof (result as any).then === 'function') {
-              return (result as Promise<any>)
-                .then(actualResult => {
-                  if (actualResult !== undefined && !res.headersSent) {
-                    res.json(actualResult);
-                  }
-                  return true;
-                })
-                .catch(async err => {
-                  const handled = await this.invokeErrorHandler(err, req, res);
-                  if (!handled) answerRouteFailure(res, { error: 'Internal server error' });
-                  return true;
-                });
+              return this.fastRouteLater(result as Promise<any>, req, res, entered);
             } else {
-              if (result !== undefined && !res.headersSent) {
+              if (result !== undefined && !answered(res)) {
                 res.json(result);
               }
               return true;
             }
           } catch (err) {
-            return (async () => {
-              const handled = await this.invokeErrorHandler(err, req, res);
-              if (!handled) answerRouteFailure(res, { error: 'Internal server error' });
-              return true;
-            })();
+            return goOn(res, entered, this.fastRouteFailed, this, err, req, res);
           }
         }
 
@@ -1503,30 +1509,15 @@ export class UnifiedRouter {
           const result = route.handler(req, res);
 
           if (result && typeof (result as any).then === 'function') {
-            return (result as Promise<any>)
-              .then(actualResult => {
-                if (actualResult !== undefined && !res.headersSent) {
-                  res.json(actualResult);
-                }
-                return true;
-              })
-              .catch(async err => {
-                const handled = await this.invokeErrorHandler(err, req, res);
-                if (!handled) answerRouteFailure(res, { error: 'Internal server error' });
-                return true;
-              });
+            return this.fastRouteLater(result as Promise<any>, req, res, entered);
           } else {
-            if (result !== undefined && !res.headersSent) {
+            if (result !== undefined && !answered(res)) {
               res.json(result);
             }
             return true;
           }
         } catch (err) {
-          return (async () => {
-            const handled = await this.invokeErrorHandler(err, req, res);
-            if (!handled) answerRouteFailure(res, { error: 'Internal server error' });
-            return true;
-          })();
+          return goOn(res, entered, this.fastRouteFailed, this, err, req, res);
         }
       }
 
@@ -1535,6 +1526,35 @@ export class UnifiedRouter {
     }
 
     return null;
+  }
+
+  // What comes once a handler has not answered at once, here and further down, is in
+  // functions of its own: what a closure takes along costs every call of the
+  // function it is in.
+  private fastRouteLater(
+    result: Promise<any>,
+    req: HttpRequest,
+    res: HttpResponse,
+    entered: AsyncContext | undefined
+  ): Promise<boolean> {
+    return result
+      .then(value => {
+        if (value !== undefined && !answered(res)) goOn(res, entered, res.json, res, value);
+        return true;
+      })
+      .catch(err => goOn(res, entered, this.fastRouteFailed, this, err, req, res));
+  }
+
+  // The failure of a route without phases. (A module's handler is one, with
+  // middleware of its own that may have kept another async context.)
+  private async fastRouteFailed(
+    error: unknown,
+    req: HttpRequest,
+    res: HttpResponse
+  ): Promise<boolean> {
+    const handled = await this.invokeErrorHandler(error, req, res);
+    if (!handled) answerRouteFailure(res, { error: 'Internal server error' });
+    return true;
   }
 
   // 'admin/users/1' in the request line. Node's HTTP parser answers 400 before
@@ -1558,7 +1578,7 @@ export class UnifiedRouter {
    * bounded-cardinality http.route attribute, where the raw path is unbounded.
    */
   matchRoute(method: string, path: string): string | undefined {
-    const upper = UPPERCASE_METHODS.has(method) ? method : method.toUpperCase();
+    const upper = upperCase(method);
     const staticRoute = this.staticRoutesByMethod.get(upper)?.get(path);
     if (staticRoute !== undefined) return staticRoute.schema.path;
     const dynamic = this.radixRouter.findRoute(upper, path);
@@ -1605,32 +1625,42 @@ export class UnifiedRouter {
   }
 
   // The route's phases from number `from` on, in order (most routes have none
-  // or few), then its handler. A middleware of a phase that called next() in
-  // an async context of its own has the rest of the route run in it.
+  // or few), then its handler. After a phase that has kept another async
+  // context, the rest of the route runs in that one (http/utils/async-context).
   private executeRouteFrom(
     from: number,
     route: InternalRoute,
     req: HttpRequest,
     res: HttpResponse
   ): void | Promise<void> {
-    const context = keptAsyncContext(req);
+    const entered = keptContext(res);
     try {
       const order = route.executionOrder;
       for (let i = from; i < order.length; i++) {
-        if (res.headersSent) break;
+        if (answered(res)) break;
         const pending = this.executePhase(order[i] as string, route, req, res);
-        if (pending !== undefined) return this.resumeRoute(pending, i + 1, route, req, res);
-        if (keptAsyncContext(req) !== context) {
-          return inAsyncContext(req, this.executeRouteFrom, this, i + 1, route, req, res);
+        if (pending !== undefined) {
+          return this.resumeRoute(pending, i + 1, route, req, res, entered);
+        }
+        const kept = keptSince(res, entered);
+        if (kept !== undefined) {
+          return kept.runInAsyncScope(this.executeRouteFrom, this, i + 1, route, req, res);
         }
       }
       const pending = this.executeHandler(route, req, res);
-      if (pending !== undefined) {
-        return pending.then(undefined, error => this.routeFailed(error, route, req, res));
-      }
+      if (pending !== undefined) return this.unlessItFails(pending, route, req, res);
     } catch (error) {
-      return inAsyncContext(req, this.routeFailed, this, error, route, req, res);
+      return goOn(res, entered, this.routeFailed, this, error, route, req, res);
     }
+  }
+
+  private unlessItFails(
+    pending: Promise<void>,
+    route: InternalRoute,
+    req: HttpRequest,
+    res: HttpResponse
+  ): Promise<void> {
+    return pending.then(undefined, error => this.routeFailed(error, route, req, res));
   }
 
   // The rest of a route from the first phase that went asynchronous.
@@ -1639,15 +1669,22 @@ export class UnifiedRouter {
     next: number,
     route: InternalRoute,
     req: HttpRequest,
-    res: HttpResponse
+    res: HttpResponse,
+    entered: AsyncContext | undefined
   ): Promise<void> {
+    const own = contextAfterWaiting();
+    let failure: { error: unknown } | undefined;
     try {
       await pending;
     } catch (error) {
-      await inAsyncContext(req, this.routeFailed, this, error, route, req, res);
+      failure = { error };
+    }
+    if (own !== undefined) handOver(res, entered, own);
+    if (failure !== undefined) {
+      await goOn(res, entered, this.routeFailed, this, failure.error, route, req, res);
       return;
     }
-    await inAsyncContext(req, this.executeRouteFrom, this, next, route, req, res);
+    await goOn(res, entered, this.executeRouteFrom, this, next, route, req, res);
   }
 
   // The handler, and its return value as the JSON reply when it did not
@@ -1657,21 +1694,24 @@ export class UnifiedRouter {
     req: HttpRequest,
     res: HttpResponse
   ): void | Promise<void> {
-    if (res.headersSent) {
-      // Headers already sent by middleware (e.g., cache hit, validation error, rate limit, auth)
+    if (answered(res)) {
+      // Answered by middleware (e.g., cache hit, validation error, rate limit, auth)
       // This is expected behavior, not an error
       logger.debug('Handler skipped - response already sent by middleware', 'Execution');
       return;
     }
     const result: any = route.schema.handler(req, res);
-    if (result && typeof result.then === 'function') {
-      return (result as Promise<any>).then(value => this.sendResult(value, res));
-    }
-    return this.sendResult(result, res);
+    return result && typeof result.then === 'function'
+      ? this.sendLater(result, res)
+      : this.sendResult(result, res);
+  }
+
+  private sendLater(result: Promise<any>, res: HttpResponse): Promise<void> {
+    return result.then(value => this.sendResult(value, res));
   }
 
   private sendResult(result: any, res: HttpResponse): void | Promise<void> {
-    if (result === undefined || res.headersSent) return;
+    if (result === undefined || answered(res)) return;
     const sent: any = res.json(result);
     if (sent && typeof sent.then === 'function') return sent as Promise<void>;
   }
@@ -1735,15 +1775,17 @@ export class UnifiedRouter {
         // Auth uses middleware (from requireAuth helper) - created lazily
         if (schema.auth) {
           if (!route.authMiddleware) {
-            route.authMiddleware = requireAuth({
-              ...(schema.auth.roles !== undefined && { roles: schema.auth.roles }),
-              ...(schema.auth.permissions !== undefined && {
-                permissions: schema.auth.permissions,
-              }),
-              ...(schema.auth.optional !== undefined && {
-                allowUnauthenticated: schema.auth.optional,
-              }),
-            });
+            route.authMiddleware = inSameContext(
+              requireAuth({
+                ...(schema.auth.roles !== undefined && { roles: schema.auth.roles }),
+                ...(schema.auth.permissions !== undefined && {
+                  permissions: schema.auth.permissions,
+                }),
+                ...(schema.auth.optional !== undefined && {
+                  allowUnauthenticated: schema.auth.optional,
+                }),
+              })
+            );
           }
           if (route.authValidator !== undefined) {
             return this.executeAuthWithValidator(route, schema.auth, req, res);
@@ -1799,10 +1841,10 @@ export class UnifiedRouter {
     const pending = this.executeMiddleware(route.authMiddleware as Middleware, req, res);
     if (pending) {
       return pending.then(() => {
-        if (!res.headersSent) return runAuthValidator(auth, req, res);
+        if (!answered(res)) return runAuthValidator(auth, req, res);
       });
     }
-    if (res.headersSent) return;
+    if (answered(res)) return;
     return runAuthValidator(auth, req, res);
   }
 
@@ -1811,8 +1853,8 @@ export class UnifiedRouter {
    * validation, its middleware, cache - in the order handleRequest runs them,
    * for a caller that reaches the handler without going through handleRequest
    * (the server's direct-route table). The caller checks res.headersSent
-   * afterwards, and runs the handler through inAsyncContext(); a next(err) or
-   * a throw surfaces as a throw / rejection.
+   * afterwards, and goes on with goOn() (http/utils/async-context); a next(err)
+   * or a throw surfaces as a throw / rejection.
    */
   runRoutePhases(
     registered: RegisteredRoute,
@@ -1828,14 +1870,17 @@ export class UnifiedRouter {
     req: HttpRequest,
     res: HttpResponse
   ): void | Promise<void> {
-    const context = keptAsyncContext(req);
+    const entered = keptContext(res);
     const order = route.executionOrder;
     for (let i = from; i < order.length; i++) {
-      if (res.headersSent) return;
+      if (answered(res)) return;
       const pending = this.executePhase(order[i] as string, route, req, res);
-      if (pending !== undefined) return this.resumeRoutePhases(pending, i + 1, route, req, res);
-      if (keptAsyncContext(req) !== context) {
-        return inAsyncContext(req, this.runRoutePhasesFrom, this, i + 1, route, req, res);
+      if (pending !== undefined) {
+        return this.resumeRoutePhases(pending, i + 1, route, req, res, entered);
+      }
+      const kept = keptSince(res, entered);
+      if (kept !== undefined) {
+        return kept.runInAsyncScope(this.runRoutePhasesFrom, this, i + 1, route, req, res);
       }
     }
   }
@@ -1845,11 +1890,22 @@ export class UnifiedRouter {
     next: number,
     route: InternalRoute,
     req: HttpRequest,
-    res: HttpResponse
+    res: HttpResponse,
+    entered: AsyncContext | undefined
   ): Promise<void> {
-    await pending;
-    holdAsyncContext(req);
-    await inAsyncContext(req, this.runRoutePhasesFrom, this, next, route, req, res);
+    const own = contextAfterWaiting();
+    let held: object | undefined;
+    try {
+      await pending;
+    } finally {
+      // (the error handler goes on in it as well)
+      held = handOver(res, entered, own);
+    }
+    try {
+      await goOn(res, entered, this.runRoutePhasesFrom, this, next, route, req, res);
+    } finally {
+      handedOver(res, entered, held);
+    }
   }
 
   /**
@@ -1873,11 +1929,27 @@ export class UnifiedRouter {
     req: HttpRequest,
     res: HttpResponse
   ): void | Promise<void> {
-    if (!list) return;
-    for (let i = 0; i < list.length; i++) {
+    if (list) return this.executeMiddlewareFrom(0, list, req, res, keptContext(res));
+  }
+
+  // The list from number `from` on. `entered` is the async context what runs now is
+  // in, as far as it was kept (http/utils/async-context). Behind a middleware that
+  // has kept another one, the rest of the list runs in that.
+  private executeMiddlewareFrom(
+    from: number,
+    list: readonly Middleware[],
+    req: HttpRequest,
+    res: HttpResponse,
+    entered: AsyncContext | undefined
+  ): void | Promise<void> {
+    for (let i = from; i < list.length; i++) {
+      const kept = keptSince(res, entered);
+      if (kept !== undefined) {
+        return goOnIn(res, kept, this.executeMiddlewareFrom.bind(this), i, list, req, res);
+      }
       const pending = this.executeMiddleware(list[i] as Middleware, req, res);
-      if (pending) return this.resumeMiddlewareList(pending, list, i + 1, req, res);
-      if (res.headersSent) return;
+      if (pending) return this.resumeMiddlewareList(pending, list, i + 1, req, res, entered);
+      if (answered(res)) return;
     }
   }
 
@@ -1886,15 +1958,18 @@ export class UnifiedRouter {
     list: readonly Middleware[],
     next: number,
     req: HttpRequest,
-    res: HttpResponse
+    res: HttpResponse,
+    entered: AsyncContext | undefined
   ): Promise<void> {
+    const own = contextAfterWaiting();
     await pending;
-    if (res.headersSent) return;
-    holdAsyncContext(req);
-    for (let i = next; i < list.length; i++) {
-      const r = this.executeMiddleware(list[i] as Middleware, req, res);
-      if (r) await r;
-      if (res.headersSent) return;
+    if (next === list.length || answered(res)) return;
+    const held = handOver(res, entered, own);
+    try {
+      const rest = this.executeMiddlewareFrom(next, list, req, res, entered);
+      if (rest) await rest;
+    } finally {
+      handedOver(res, entered, held);
     }
   }
 
@@ -1909,75 +1984,41 @@ export class UnifiedRouter {
     req: HttpRequest,
     res: HttpResponse
   ): void | Promise<void> {
-    let resolved = false;
-    // An error handed to next(err). The standard (req, res, next) contract:
-    // next(err) aborts the chain and goes to the error path - it must never
-    // advance to the handler, since that is how a guard denies a request.
-    let nextError: unknown;
-    let hasNextError = false;
-    let settle: (() => void) | undefined;
-    let fail: ((reason: unknown) => void) | undefined;
-
-    // The rest of the request runs in the async context next() is called in
-    // (http/utils/async-context). One that comes after the middleware is done
-    // finds the chain past it.
-    const next = (err?: unknown) => {
-      if (resolved) return;
-      resolved = true;
-      if (decidesAsyncContext(middleware)) keepAsyncContext(req);
-      if (isNextError(err)) {
-        hasNextError = true;
-        nextError = err;
-        if (fail) fail(err);
-        return;
-      }
-      if (settle) settle();
-    };
-
+    // An error handed to next(err) aborts the chain and goes to the error path
+    // (isNextError): it must never advance to the handler, since that is how a
+    // guard denies a request.
+    const step = new Step(decidesContext(middleware), undefined);
+    const next = nextOf(step, res);
     let result: any;
     try {
-      result =
-        keptAsyncContext(req) === undefined
-          ? middleware(req, res, next)
-          : callInAsyncContext(req, () => resolved, middleware, req, res, next);
+      result = middleware(req, res, next);
     } catch (error) {
       // Matches the previous promise form: a throw after next() already
       // advanced the chain was swallowed; otherwise it rejects/throws.
-      if (resolved && !hasNextError) return;
-      resolved = true;
-      throw hasNextError ? nextError : error;
-    }
-
-    // Duck typing faster than instanceof
-    const isThenable = result && typeof result.then === 'function';
-
-    if (!isThenable) {
-      // next(err) called synchronously: abort exactly as a synchronous throw would.
-      if (hasNextError) throw nextError;
-      // Sync middleware: previously this either resolved via next() or was
-      // auto-advanced - settled either way before any await could observe it.
-      resolved = true;
+      if (!step.settled) {
+        step.settled = true;
+        throw error;
+      }
+      if (step.error !== undefined) throw step.error;
       return;
+    } finally {
+      step.returned(res, true);
     }
 
-    if (resolved) {
+    if (isPromise(result)) {
+      if (!step.settled) return doneLater(step, result as Promise<any>);
       // next() ran synchronously, so the chain already advanced. Keep the
       // returned promise's rejection handled, exactly as the old .catch(reject)
       // did on an already-resolved promise, so it never surfaces as unhandled.
       (result as Promise<any>).then(undefined, () => {});
-      if (hasNextError) throw nextError;
-      return;
     }
-
-    return new Promise<void>((resolve, reject) => {
-      settle = resolve;
-      fail = reject;
-      // (settled without next(): the chain goes on where the middleware left it)
-      (result as Promise<any>).then(() => {
-        resolved = true;
-        resolve();
-      }, reject);
-    });
+    // next(err) called synchronously: abort exactly as a synchronous throw would.
+    if (step.error !== undefined) throw step.error;
+    // It has connected a stream to the response, and calls next() if that fails
+    if (!step.settled && answered(res) && !answeredForGood(res)) return doneLater(step, undefined);
+    // Sync middleware: previously this either resolved via next() or was
+    // auto-advanced - settled either way before any await could observe it.
+    step.settled = true;
   }
 
   // ===== Helper Methods =====

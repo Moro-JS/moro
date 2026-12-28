@@ -1,5 +1,12 @@
 /* eslint-disable no-undef */
-import { createApp, createAppEdge, middleware, HOOK_EVENTS } from '../../src/index.js';
+import * as http2 from 'http2';
+import {
+  createApp,
+  createAppEdge,
+  createAppLambda,
+  middleware,
+  HOOK_EVENTS,
+} from '../../src/index.js';
 import { Moro } from '../../src/moro.js';
 import { resetConfig } from '../../src/core/config/index.js';
 import { UnifiedRouter } from '../../src/core/routing/unified-router.js';
@@ -245,5 +252,102 @@ describe.each(BACKENDS)('Request hooks that gate a request on the %s backend', b
     const res = await fetch(`${base}/data`, { headers: { 'x-api-key': 'headersSent getter' } });
     expect(res.status).toBeGreaterThanOrEqual(500);
     expect(handlerRan).toBe(false);
+  });
+});
+
+// A response hook ends what a request hook has begun (a timer, a transaction): it
+// runs once for every reply, whoever gives it, and behind all request hooks.
+const SERVERS: Array<[string, object | undefined]> = [
+  ["Node's server", { engine: 'node' }],
+  ["Node's server, HTTP/2", { engine: 'node', http2: true }],
+  ...((engineLoadable
+    ? [
+        ['the native engine', { engine: 'moro' }],
+        ['the native engine, HTTP/2', { engine: 'moro', http2: true }],
+      ]
+    : []) as Array<[string, object]>),
+  ['AWS Lambda', undefined],
+];
+describe.each(SERVERS)('Response hooks on %s', (_name, server) => {
+  let app: any;
+  let session: http2.ClientHttp2Session | undefined;
+  afterEach(async () => {
+    session?.destroy();
+    session = undefined;
+    if (app) await closeApp(app);
+    resetConfig();
+  });
+
+  async function boot(): Promise<(path: string) => Promise<number>> {
+    if (server === undefined) {
+      const handler = app.getHandler();
+      return async path => (await handler({ httpMethod: 'GET', path, headers: {} }, {})).statusCode;
+    }
+    const port = createTestPort();
+    await new Promise<void>(resolve => app.listen(port, '127.0.0.1', () => resolve()));
+    const base = `http://127.0.0.1:${port}`;
+    if (!(server as any).http2) return async path => (await fetch(base + path)).status;
+    session = http2.connect(base);
+    return path =>
+      new Promise((resolve, reject) => {
+        let status = 0;
+        const stream = session!.request({ ':path': path });
+        stream.on('response', headers => (status = Number(headers[':status'])));
+        stream.on('error', reject).on('data', () => {});
+        stream.on('end', () => resolve(status)).end();
+      });
+  }
+
+  it('run once for every reply, behind the request hooks', async () => {
+    const options = { logger: { level: 'fatal' } };
+    app = await (server === undefined
+      ? createAppLambda(options as any)
+      : createApp({ ...options, server } as any));
+    let log: string[] = [];
+    app.hooks.before('request', () => void log.push('began'));
+    app.hooks.before('request', async ({ request, response }: any) => {
+      const refuse = () => response.status(401).json({ error: 'no' });
+      if (request.path === '/refused') refuse();
+      if (request.path === '/refused-later') await delay(5).then(refuse);
+      if (request.path === '/fails') throw new Error('no');
+      if (request.path === '/fails-later')
+        await delay(5).then(() => Promise.reject(new Error('no')));
+    });
+    // (one that takes longer than the reply)
+    app.hooks.before('request', async () => {
+      await delay(10);
+      log.push('looked');
+    });
+    app.hooks.after('response', ({ response }: any) => {
+      log.push(`ended: ${response.statusCode}`);
+    });
+    app.setErrorHandler((_error: any, _req: any, res: any) =>
+      res.status(403).json({ error: 'no' })
+    );
+    app.get('/answered', () => ({ ok: true }));
+    app.get('/throws', () => {
+      throw new Error('no');
+    });
+
+    const ask = await boot();
+    // (A failed request hook is answered by the serverless runtime itself, after
+    // the response hooks: they are waited for there.)
+    const [answer, told] = server === undefined ? [500, 200] : [403, 403];
+    const cases: Array<[string, number, string[]]> = [
+      ['/answered', 200, ['began', 'looked', 'ended: 200']],
+      ['/throws', 403, ['began', 'looked', 'ended: 403']],
+      ['/nowhere', 404, ['began', 'looked', 'ended: 404']],
+      ['/refused', 401, ['began', 'looked', 'ended: 401']],
+      ['/refused-later', 401, ['began', 'looked', 'ended: 401']],
+      ['/fails', answer, ['began', `ended: ${told}`]],
+      ['/fails-later', answer, ['began', `ended: ${told}`]],
+    ];
+    for (const [path, status, want] of cases) {
+      log = [];
+      const got = await ask(path);
+      await waitFor(() => log.length >= want.length, { description: `${path} to be ended` });
+      await delay(15);
+      expect([path, got, log]).toEqual([path, status, want]);
+    }
   });
 });

@@ -7,10 +7,12 @@
 // same read. Up to 1.9.8 it was, on Node 20 and 22 on both servers.
 import { describe, it, expect, afterEach } from '@jest/globals';
 import { AsyncLocalStorage } from 'async_hooks';
+import { execFile } from 'child_process';
 import * as http2 from 'http2';
 import * as net from 'net';
 import { once } from 'events';
 import * as path from 'path';
+import { promisify } from 'util';
 import { createApp } from '../../src/index.js';
 import { resetConfig } from '../../src/core/config/index.js';
 import { closeApp, createTestPort } from '../setup.js';
@@ -155,6 +157,79 @@ for (const engine of ['moro', 'node']) {
       for (let i = 0; i < 20; i++) expect(await overHttp2(port)).toEqual(EXPECTED);
     });
 
+    // (The second is answered first, and its reply waits for the first one's.)
+    it.each(['run', 'enterWith'])('is its own in the response hook, with %s', async way => {
+      const user = new AsyncLocalStorage<string>();
+      const app: any = await createApp({ logger: { level: 'fatal' }, server: { engine } } as any);
+      open.push(app);
+      const seen: string[] = [];
+      app.hooks.after('response', ({ request }: any) => {
+        seen.push(`${request.headers['x-user']}: ${user.getStore()}`);
+      });
+      app.use((req: any, _res: any, next: () => void) => {
+        if (way === 'run') return user.run(req.headers['x-user'], next);
+        user.enterWith(req.headers['x-user']);
+        next();
+      });
+      app.get('/slow', async () => {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        return { user: 'x' };
+      });
+      app.get('/now', () => ({ user: 'x' }));
+      const port = createTestPort();
+      await new Promise<void>(resolve => app.listen(port, () => resolve()));
+      await exchange(port, wire('/slow', 'ann') + wire('/now', 'bob', true));
+      for (let i = 0; i < 100 && seen.length < 2; i++) await new Promise(r => setTimeout(r, 5));
+      expect(seen.sort()).toEqual(['ann: ann', 'bob: bob']);
+    });
+
+    // (A session, a rate limit, a CSRF check: a request hook that says no)
+    it('is its own in the response hook of a request a hook has answered', async () => {
+      const user = new AsyncLocalStorage<string>();
+      const app: any = await createApp({ logger: { level: 'fatal' }, server: { engine } } as any);
+      open.push(app);
+      const seen: string[] = [];
+      app.hooks.before('request', ({ request, response }: any) => {
+        if (request.path === '/refused') response.status(401).json({ user: 'x' });
+      });
+      app.hooks.after('response', ({ request }: any) => {
+        seen.push(`${request.path}: ${user.getStore()}`);
+      });
+      app.use((req: any, _res: any, next: () => void) => user.run(req.headers['x-user'], next));
+      app.get('/slow', async () => {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        return { user: 'x' };
+      });
+      const port = createTestPort();
+      await new Promise<void>(resolve => app.listen(port, () => resolve()));
+      await exchange(port, wire('/slow', 'ann') + wire('/refused', undefined, true));
+      for (let i = 0; i < 100 && seen.length < 2; i++) await new Promise(r => setTimeout(r, 5));
+      expect(seen.sort()).toEqual(['/refused: undefined', '/slow: ann']);
+    });
+
+    // Before Node 24 a promise brings its context along only once a storage has
+    // been used: those that wait at that moment would share one.
+    it.each([
+      ['http1', 'app'],
+      ['h2', 'app'],
+      ['http1', 'hook'],
+      ['h2', 'hook'],
+      ['http1', 'body'],
+      ['h2', 'body'],
+      ['http1', 'route'],
+      ...(engine === 'node' ? ['http1', 'h2'].map(v => [v, 'slash']) : []),
+      ['http1', 'validator'],
+      ['http1', 'module'],
+      ['http1', 'module-error'],
+    ])('is its own for those that wait when a storage is first used (%s, %s)', async (v, wait) => {
+      const fixture = path.join(__dirname, '../fixtures/context/first-use.ts');
+      const args = [require.resolve('tsx/cli'), fixture, engine, v, wait, `${createTestPort()}`];
+      const { stdout } = await promisify(execFile)(process.execPath, args, { timeout: 25000 });
+      const all = JSON.parse(/RESULT (.*)/.exec(stdout)?.[1] ?? 'null');
+      const own = (name: string) => [name, [name, name]];
+      expect(all).toEqual([own('ann'), own('nobody'), own('nobody'), own('bob'), own('nobody')]);
+    });
+
     it('is its own among pipelined requests', async () => {
       const port = await start({ engine });
       const text = MIXED.map(([path, user], i) => wire(path, user, i === MIXED.length - 1));
@@ -164,6 +239,18 @@ for (const engine of ['moro', 'node']) {
     });
   });
 }
+
+// Before Node 24 the first login of a process stayed for all requests without one
+it.each(['hook', 'middleware', 'handler'])(
+  'a login does not stay with a serverless process: in a %s',
+  async where => {
+    const fixture = path.join(__dirname, '../fixtures/context/first-use.ts');
+    const args = [require.resolve('tsx/cli'), fixture, 'lambda', '-', where, '0'];
+    const { stdout } = await promisify(execFile)(process.execPath, args, { timeout: 25000 });
+    const seen = JSON.parse(/RESULT (.*)/.exec(stdout)?.[1] ?? 'null');
+    expect(seen).toEqual(['ann', 'nobody', 'bob', 'nobody', 'nobody']);
+  }
+);
 
 describeEngine('request context (gRPC)', () => {
   it('is its own among calls that come together', async () => {

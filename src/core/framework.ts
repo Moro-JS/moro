@@ -16,7 +16,6 @@ import {
 } from './routing/strict-middleware.js';
 import {
   UnifiedRouter,
-  isNextError,
   runAuthValidator,
   warnUncalledGuards,
   warnUnsupportedAuthKeys,
@@ -50,11 +49,19 @@ import {
 } from './http/utils/ssl-config.js';
 import type { EngineStats } from './http/utils/engine-stats.js';
 import {
-  callInAsyncContext,
-  holdAsyncContext,
-  inAsyncContext,
+  AsyncContext,
+  callInKeptContext,
+  contextAfterWaiting,
+  decidesContext,
+  handedOver,
+  handOver,
+  heldHere,
+  inContext,
   inSameContext,
-  keepAsyncContext,
+  keptContext,
+  keptSince,
+  leaveContext,
+  sentHere,
 } from './http/utils/async-context.js';
 import { clientAddress, compileTrustProxy } from './http/utils/trust-proxy.js';
 import {
@@ -75,6 +82,15 @@ import {
   wantsWebSocketCompression,
 } from './networking/websocket-adapter.js';
 import { cors, helmet, compression, MIDDLEWARE_FACTORY } from './middleware/built-in/index.js';
+import { answered, answeredForError, answeredForGood } from './http/utils/answered.js';
+import {
+  atNextOf,
+  failureOf,
+  isPromise,
+  nextOf,
+  settledLater,
+  Step,
+} from './http/utils/middleware-dispatch.js';
 
 // A client-supplied x-request-id is echoed into error bodies and log lines, so
 // it is taken only when it looks like an id: 1-128 characters from the set
@@ -874,6 +890,11 @@ export class Moro extends EventEmitter {
     moduleEventBus: any
   ) {
     const handlerKey = `${config.name}.${route.handler}`;
+    // Looked up for every request. As the key of an object it is a string V8 knows; one
+    // that was put together (defineModule() does that) has V8 throw away what it has
+    // compiled of the function that looks it up, each time.
+    const [handlerName] = Object.keys({ [route.handler]: 0 }) as [string];
+    const handlerNames = Object.keys(config.routeHandlers || {});
 
     // The module's middleware and the route's own. With
     // routing.strictMiddleware their three-parameter functions are put under
@@ -889,6 +910,7 @@ export class Moro extends EventEmitter {
 
     // What the route declares, resolved once here so that a route without
     // them does nothing for them per request.
+    const guards = [moduleMiddleware, routeMiddleware].filter(list => list?.length) as any[][];
     const rateLimitConfig = route.rateLimit || undefined;
     const cacheConfig = route.cache || undefined;
     const routeAuth = (route as any).auth;
@@ -904,14 +926,17 @@ export class Moro extends EventEmitter {
       Math.max(1, Math.ceil((this.config.performance?.circuitBreaker?.resetTimeout ?? 0) / 1000))
     );
 
-    const requestIdOf = (req: HttpRequest): string => {
-      const clientRequestId = req.headers['x-request-id'];
+    // For what tells of an error (it takes a random number, so only then)
+    const requestIdOf = (headers: HttpRequest['headers']): string => {
+      const clientRequestId = headers['x-request-id'];
       return typeof clientRequestId === 'string' && CLIENT_REQUEST_ID.test(clientRequestId)
         ? clientRequestId
         : crypto.randomBytes(8).toString('hex');
     };
 
-    const fail = (error: any, res: HttpResponse, requestId: string): never => {
+    const fail = (error: any, headers: HttpRequest['headers'], res: HttpResponse): never => {
+      answeredForError(res); // (lets go of a stream that has brought nothing)
+      const requestId = requestIdOf(headers);
       this.logger.error(`Route handler error [${requestId}]: ${error.message}`, 'Handler', {
         requestId,
         handlerKey,
@@ -931,24 +956,242 @@ export class Moro extends EventEmitter {
       throw error;
     };
 
-    // The route, for a request its middleware has let through
-    const run = async (req: HttpRequest, res: HttpResponse, requestId: string): Promise<any> => {
+    // What the route asks of a request before its handler, each in the async context
+    // of the request (http/utils/async-context). false: it has been refused, and
+    // answered; a promise: ask the response once it is there.
+    const authorize = (req: HttpRequest, res: HttpResponse): boolean | void | Promise<void> => {
+      const auth = (req as any).auth;
+
+      if (!auth && !authValidatorOnly) {
+        res.status(401);
+        res.json({
+          success: false,
+          error: 'Authentication required',
+          message: 'You must be logged in to access this resource',
+        });
+        return false;
+      }
+
+      // Check authentication requirement (default is required unless optional: true)
+      if (auth && !routeAuth.optional && !auth.isAuthenticated) {
+        res.status(401);
+        res.json({
+          success: false,
+          error: 'Authentication required',
+          message: 'You must be logged in to access this resource',
+        });
+        return false;
+      }
+
+      // Skip further checks if not authenticated but optional
+      if (!auth || (!auth.isAuthenticated && routeAuth.optional)) {
+        // Continue to handler
+      } else if (auth.isAuthenticated) {
+        const user = auth.user;
+
+        // Check roles if specified
+        if (routeAuth.roles && routeAuth.roles.length > 0) {
+          const userRoles = user?.roles || [];
+          // Compared entry by entry: on a string, includes() is a substring
+          // test, and 'not-an-admin' would satisfy 'admin'.
+          const roleList = normalizeAuthList(userRoles);
+          const hasRole = routeAuth.roles.some((role: string) => roleList.includes(role));
+
+          if (!hasRole) {
+            res.status(403);
+            res.json({
+              success: false,
+              error: 'Insufficient permissions',
+              message: `Required roles: ${routeAuth.roles.join(', ')}`,
+              userRoles,
+            });
+            return false;
+          }
+        }
+
+        // Check permissions if specified
+        if (routeAuth.permissions && routeAuth.permissions.length > 0) {
+          const userPermissions = user?.permissions || [];
+          const permissionList = normalizeAuthList(userPermissions);
+          const hasPermission = routeAuth.permissions.every((permission: string) =>
+            permissionList.includes(permission)
+          );
+
+          if (!hasPermission) {
+            res.status(403);
+            res.json({
+              success: false,
+              error: 'Insufficient permissions',
+              message: `Required permissions: ${routeAuth.permissions.join(', ')}`,
+              userPermissions,
+            });
+            return false;
+          }
+        }
+      }
+
+      // The route's own check of this request (for example that the user
+      // owns the record), for a request that passed the checks above
+      if (authValidator !== undefined) return runAuthValidator(routeAuth, req, res);
+      return true;
+    };
+
+    const validate = (req: HttpRequest, res: HttpResponse): boolean => {
+      const { validation } = route;
+      if (!validation) return true;
+      const { headers: received } = req;
       try {
+        const { body, query, params, headers } = validation;
+        if (body && req.body !== undefined) req.body = body.parse(req.body);
+        if (query && req.query !== undefined) req.query = query.parse(req.query);
+        if (params && req.params !== undefined) req.params = params.parse(req.params);
+        if (headers && req.headers !== undefined) req.headers = headers.parse(req.headers);
+
+        this.logger.debug('Module route validation passed', 'ModuleValidation', {
+          route: `${route.method} ${route.path}`,
+          module: config.name,
+        });
+      } catch (validationError: any) {
+        if (validationError.issues) {
+          const requestId = requestIdOf(received);
+          this.logger.debug('Module route validation failed', 'ModuleValidation', {
+            route: `${route.method} ${route.path}`,
+            module: config.name,
+            errors: validationError.issues.length,
+          });
+
+          // Format errors
+          const errors = validationError.issues.map((issue: any) => ({
+            field: issue.path.length > 0 ? issue.path.join('.') : 'request',
+            message: issue.message,
+            code: issue.code,
+            path: issue.path,
+          }));
+
+          // Use route-level or global error handler
+          const handler = route.onValidationError || this.config.modules.validation.onError;
+          if (handler) {
+            try {
+              // Determine which field failed (simplified - checks first validation type)
+              let failedField: 'body' | 'query' | 'params' | 'headers' = 'body';
+              if (validation.query) failedField = 'query';
+              if (validation.params) failedField = 'params';
+              if (validation.headers) failedField = 'headers';
+
+              const errorResponse = handler(errors, {
+                request: {
+                  method: req.method || 'UNKNOWN',
+                  path: req.path || req.url || '',
+                  url: req.url || '',
+                  headers: req.headers || {},
+                },
+                route: {
+                  path: route.path,
+                  method: route.method,
+                },
+                field: failedField,
+              });
+
+              if (errorResponse.headers) {
+                Object.entries(errorResponse.headers).forEach(([key, value]) => {
+                  res.setHeader(key, String(value));
+                });
+              }
+
+              res.status(errorResponse.status).json(errorResponse.body);
+              return false;
+            } catch (handlerError) {
+              this.logger.error('Error in validation error handler', 'ValidationError', {
+                error: handlerError instanceof Error ? handlerError.message : String(handlerError),
+              });
+
+              // Fallback if handler throws
+              res.status(500).json({
+                success: false,
+                error: 'Internal error while handling validation error',
+                requestId,
+              });
+              return false;
+            }
+          }
+
+          // Default error response if no handler
+          res.status(400).json({
+            success: false,
+            error: 'Validation failed',
+            details: errors,
+            requestId,
+          });
+          return false;
+        }
+        throw validationError;
+      }
+      return true;
+    };
+
+    // The request object of a functional handler
+    const enhance = (req: HttpRequest): any => {
+      // Use the pre-created module event bus
+      // IMPORTANT: Spread operator doesn't copy getters from IncomingMessage
+      // so we need to explicitly pass critical properties like headers
+      const enhanced: any = {
+        ...req,
+        headers: req.headers, // Explicitly preserve headers
+        params: req.params,
+        query: req.query,
+        body: req.body,
+        path: req.path,
+        method: req.method,
+        url: req.url,
+        ip: req.ip,
+        requestId: req.requestId,
+        cookies: req.cookies,
+        database: this.container.has('database') ? this.container.resolve('database') : undefined,
+        events: moduleEventBus, // Use pre-created event bus
+        app: {
+          get: (key: string) => (key === 'io' ? this.websocketAdapter : undefined),
+        },
+      };
+      this.logger.debug(`Database available: ${!!enhanced.database}`, 'Handler', {
+        moduleId: config.name,
+      });
+      return enhanced;
+    };
+
+    // The route. `guarded`: its middleware has let the request through
+    const run = async (req: HttpRequest, res: HttpResponse, guarded: boolean): Promise<any> => {
+      const { headers } = req; // (as they came: a route may replace them by what it makes of them)
+      const entered = keptContext(res);
+      const held = heldHere();
+      // The async context to go on in behind the waits: whatever of the application
+      // is called from there on is called in it (http/utils/async-context)
+      let own: AsyncContext | undefined;
+      try {
+        if (!guarded) {
+          // The module's own middleware first, then the route's
+          for (const list of guards) {
+            // false: one of them answered the request, or stopped it
+            if (!(await this.executeModuleMiddleware(list, req, res, entered))) return;
+          }
+          const kept = keptSince(res, entered);
+          if (kept !== undefined) return kept.runInAsyncScope(run, undefined, req, res, true);
+        }
+
         // Try to get functional handler first, then fall back to service-based
         let handler;
         let useEnhancedReq = false;
 
-        if (config.routeHandlers && config.routeHandlers[route.handler]) {
+        if (config.routeHandlers && config.routeHandlers[handlerName]) {
           // New functional handler
-          handler = config.routeHandlers[route.handler];
+          handler = config.routeHandlers[handlerName];
           useEnhancedReq = true;
           this.logger.debug(`Using functional handler: ${route.handler}`, 'Handler', {
-            availableHandlers: Object.keys(config.routeHandlers || {}),
+            availableHandlers: handlerNames,
           });
         } else if (this.container.has(config.name)) {
           // Old service-based handler
           const service = this.container.resolve(config.name) as any;
-          handler = service[route.handler];
+          handler = service[handlerName];
           this.logger.debug(`Using service handler: ${config.name}.${route.handler}`, 'Handler');
         } else {
           this.logger.error(`No handler found for route ${route.method} ${route.path}`, 'Handler', {
@@ -965,232 +1208,35 @@ export class Moro extends EventEmitter {
         // The route's rate limit, ahead of auth and validation as on routes
         // registered on the app
         if (rateLimitConfig) {
-          await this.router.checkRateLimit(req, res, rateLimitConfig);
-          if (res.headersSent) return;
+          const checked = this.router.checkRateLimit(req, res, rateLimitConfig);
+          own = contextAfterWaiting();
+          await checked;
+          if (answered(res)) return;
         }
 
-        // Check authentication if auth configuration is provided
-        if ((route as any).auth) {
-          const auth = (req as any).auth;
-          const authConfig = (route as any).auth;
-
-          if (!auth && !authValidatorOnly) {
-            res.status(401);
-            res.json({
-              success: false,
-              error: 'Authentication required',
-              message: 'You must be logged in to access this resource',
-            });
-            return;
+        // Whether the request may have the route
+        if (routeAuth) {
+          const allowed = inContext(own, authorize, undefined, req, res);
+          if (allowed === false) return;
+          if (allowed && allowed !== true) {
+            own ??= contextAfterWaiting();
+            await allowed;
           }
-
-          // Check authentication requirement (default is required unless optional: true)
-          if (auth && !authConfig.optional && !auth.isAuthenticated) {
-            res.status(401);
-            res.json({
-              success: false,
-              error: 'Authentication required',
-              message: 'You must be logged in to access this resource',
-            });
-            return;
-          }
-
-          // Skip further checks if not authenticated but optional
-          if (!auth || (!auth.isAuthenticated && authConfig.optional)) {
-            // Continue to handler
-          } else if (auth.isAuthenticated) {
-            const user = auth.user;
-
-            // Check roles if specified
-            if (authConfig.roles && authConfig.roles.length > 0) {
-              const userRoles = user?.roles || [];
-              // Compared entry by entry: on a string, includes() is a substring
-              // test, and 'not-an-admin' would satisfy 'admin'.
-              const roleList = normalizeAuthList(userRoles);
-              const hasRole = authConfig.roles.some((role: string) => roleList.includes(role));
-
-              if (!hasRole) {
-                res.status(403);
-                res.json({
-                  success: false,
-                  error: 'Insufficient permissions',
-                  message: `Required roles: ${authConfig.roles.join(', ')}`,
-                  userRoles,
-                });
-                return;
-              }
-            }
-
-            // Check permissions if specified
-            if (authConfig.permissions && authConfig.permissions.length > 0) {
-              const userPermissions = user?.permissions || [];
-              const permissionList = normalizeAuthList(userPermissions);
-              const hasPermission = authConfig.permissions.every((permission: string) =>
-                permissionList.includes(permission)
-              );
-
-              if (!hasPermission) {
-                res.status(403);
-                res.json({
-                  success: false,
-                  error: 'Insufficient permissions',
-                  message: `Required permissions: ${authConfig.permissions.join(', ')}`,
-                  userPermissions,
-                });
-                return;
-              }
-            }
-          }
-
-          // The route's own check of this request (for example that the user
-          // owns the record), for a request that passed the checks above
-          if (authValidator !== undefined) {
-            const pending = runAuthValidator(authConfig, req, res);
-            if (pending) await pending;
-            if (res.headersSent) return;
-          }
+          if (answered(res)) return;
         }
 
-        // Validate request if validation schema is provided
-        if (route.validation) {
-          try {
-            // Validate body
-            if (route.validation.body && req.body !== undefined) {
-              req.body = route.validation.body.parse(req.body);
-            }
+        if (!inContext(own, validate, undefined, req, res)) return;
 
-            // Validate query
-            if (route.validation.query && req.query !== undefined) {
-              req.query = route.validation.query.parse(req.query);
-            }
-
-            // Validate params
-            if (route.validation.params && req.params !== undefined) {
-              req.params = route.validation.params.parse(req.params);
-            }
-
-            // Validate headers
-            if (route.validation.headers && req.headers !== undefined) {
-              req.headers = route.validation.headers.parse(req.headers);
-            }
-
-            this.logger.debug('Module route validation passed', 'ModuleValidation', {
-              route: `${route.method} ${route.path}`,
-              module: config.name,
-            });
-          } catch (validationError: any) {
-            if (validationError.issues) {
-              this.logger.debug('Module route validation failed', 'ModuleValidation', {
-                route: `${route.method} ${route.path}`,
-                module: config.name,
-                errors: validationError.issues.length,
-              });
-
-              // Format errors
-              const errors = validationError.issues.map((issue: any) => ({
-                field: issue.path.length > 0 ? issue.path.join('.') : 'request',
-                message: issue.message,
-                code: issue.code,
-                path: issue.path,
-              }));
-
-              // Use route-level or global error handler
-              const handler = route.onValidationError || this.config.modules.validation.onError;
-              if (handler) {
-                try {
-                  // Determine which field failed (simplified - checks first validation type)
-                  let failedField: 'body' | 'query' | 'params' | 'headers' = 'body';
-                  if (route.validation.query) failedField = 'query';
-                  if (route.validation.params) failedField = 'params';
-                  if (route.validation.headers) failedField = 'headers';
-
-                  const errorResponse = handler(errors, {
-                    request: {
-                      method: req.method || 'UNKNOWN',
-                      path: req.path || req.url || '',
-                      url: req.url || '',
-                      headers: req.headers || {},
-                    },
-                    route: {
-                      path: route.path,
-                      method: route.method,
-                    },
-                    field: failedField,
-                  });
-
-                  if (errorResponse.headers) {
-                    Object.entries(errorResponse.headers).forEach(([key, value]) => {
-                      res.setHeader(key, String(value));
-                    });
-                  }
-
-                  res.status(errorResponse.status).json(errorResponse.body);
-                  return;
-                } catch (handlerError) {
-                  this.logger.error('Error in validation error handler', 'ValidationError', {
-                    error:
-                      handlerError instanceof Error ? handlerError.message : String(handlerError),
-                  });
-
-                  // Fallback if handler throws
-                  res.status(500).json({
-                    success: false,
-                    error: 'Internal error while handling validation error',
-                    requestId,
-                  });
-                  return;
-                }
-              }
-
-              // Default error response if no handler
-              res.status(400).json({
-                success: false,
-                error: 'Validation failed',
-                details: errors,
-                requestId,
-              });
-              return;
-            }
-            throw validationError;
-          }
-        }
-
-        // Prepare request object based on handler type
-        let requestToUse: any = req;
-        if (useEnhancedReq) {
-          // Use the pre-created module event bus
-          // IMPORTANT: Spread operator doesn't copy getters from IncomingMessage
-          // so we need to explicitly pass critical properties like headers
-          requestToUse = {
-            ...req,
-            headers: req.headers, // Explicitly preserve headers
-            params: req.params,
-            query: req.query,
-            body: req.body,
-            path: req.path,
-            method: req.method,
-            url: req.url,
-            ip: req.ip,
-            requestId: req.requestId,
-            cookies: req.cookies,
-            database: this.container.has('database')
-              ? this.container.resolve('database')
-              : undefined,
-            events: moduleEventBus, // Use pre-created event bus
-            app: {
-              get: (key: string) => (key === 'io' ? this.websocketAdapter : undefined),
-            },
-          };
-          this.logger.debug(`Database available: ${!!requestToUse.database}`, 'Handler', {
-            moduleId: config.name,
-          });
-        }
+        const requestToUse = useEnhancedReq ? inContext(own, enhance, undefined, req) : req;
 
         // The route's cache, once every guard above has let the request
         // through: a stored response is served here, and on a miss the
         // handler's JSON reply is stored on its way out.
         if (cacheConfig) {
-          if (await this.router.tryCache(req, res, cacheConfig)) return;
+          const { router } = this;
+          const cached = inContext(own, router.tryCache, router, req, res, cacheConfig);
+          own ??= contextAfterWaiting();
+          if (await cached) return;
         }
 
         // The handler. With performance.circuitBreaker.enabled it runs behind
@@ -1199,20 +1245,25 @@ export class Moro extends EventEmitter {
         // error the handler throws (unless it carries a 4xx status) or a 5xx
         // it answers with. What a client can cause at will does not.
         let result: any;
+        const answer = () => {
+          const pending = inContext(own, () => sentHere(handler(requestToUse, res)), undefined);
+          own ??= contextAfterWaiting();
+          return pending;
+        };
         if (circuitBreaker === undefined) {
-          result = await handler(requestToUse, res);
+          result = await answer();
         } else {
           if (circuitBreaker.isOpen()) {
             res.setHeader('Retry-After', circuitRetryAfter);
-            res.status(503).json({
+            inContext(own, res.status(503).json, res, {
               success: false,
               error: 'Service temporarily unavailable',
-              requestId,
+              requestId: requestIdOf(headers),
             });
             return;
           }
           try {
-            result = await handler(requestToUse, res);
+            result = await answer();
           } catch (handlerError) {
             if (!isClientError(handlerError)) circuitBreaker.recordFailure();
             throw handlerError;
@@ -1222,37 +1273,26 @@ export class Moro extends EventEmitter {
         }
 
         // For functional handlers, ensure the response is sent
-        if (useEnhancedReq && result !== undefined && result !== null && !res.headersSent) {
+        if (useEnhancedReq && result !== undefined && result !== null && !answered(res)) {
           this.logger.debug(`Sending functional handler result`, 'Handler', {
             result,
           });
-          res.json(result);
+          inContext(own, res.json, res, result);
         }
 
+        // What still comes behind this (the reply of a service's handler, the
+        // application's error handler) sees what the handler has stored, as for a
+        // route registered on the app
+        if (!answered(res)) leaveContext(res, held, own);
         return result;
       } catch (error: any) {
-        fail(error, res, requestId);
+        const kept = keptSince(res, entered); // (by a middleware)
+        if (kept === undefined) leaveContext(res, held, own);
+        inContext(kept ?? own, fail, undefined, error, headers, res);
       }
     };
 
-    // Behind middleware: the module's own first, then the route's
-    const runGuarded = async (req: HttpRequest, res: HttpResponse, requestId: string) => {
-      try {
-        for (const list of [moduleMiddleware, routeMiddleware]) {
-          // false: a middleware answered the request, or stopped it
-          if (list?.length && !(await this.executeModuleMiddleware(list, req, res))) return;
-        }
-      } catch (error: any) {
-        inAsyncContext(req, fail, undefined, error, res, requestId);
-      }
-      // In the async context the last of them called next() in
-      return inAsyncContext(req, run, undefined, req, res, requestId);
-    };
-
-    return (req: HttpRequest, res: HttpResponse) =>
-      moduleMiddleware?.length || routeMiddleware?.length
-        ? runGuarded(req, res, requestIdOf(req))
-        : run(req, res, requestIdOf(req));
+    return (req: HttpRequest, res: HttpResponse) => run(req, res, guards.length === 0);
   }
 
   // Whether app.setErrorHandler() was called. The handler is kept by the
@@ -1263,12 +1303,15 @@ export class Moro extends EventEmitter {
 
   /**
    * Execute module middleware (resolve strings or use functions directly)
-   * Returns false if middleware stopped execution, true to continue
+   * Returns false if middleware stopped execution, true to continue.
+   * `entered` is the async context the caller is in, as far as it was kept
+   * (http/utils/async-context).
    */
   private async executeModuleMiddleware(
     middleware: any[],
     req: HttpRequest,
-    res: HttpResponse
+    res: HttpResponse,
+    entered: AsyncContext | undefined
   ): Promise<boolean> {
     // Get middleware manager from container (may not exist in all contexts)
     let middlewareManager: any = null;
@@ -1279,114 +1322,107 @@ export class Moro extends EventEmitter {
     }
 
     // They run behind awaits of this function: what one of them does to the
-    // async context is handed on through the request (http/utils/async-context)
-    holdAsyncContext(req);
+    // async context is handed over
+    const held = handOver(res, entered);
+    try {
+      for (const mw of middleware) {
+        let resolvedMiddleware: any;
 
-    for (const mw of middleware) {
-      let resolvedMiddleware: any;
-
-      if (typeof mw === 'string') {
-        resolvedMiddleware = await this.resolveNamedMiddleware(mw, middlewareManager);
-        if (resolvedMiddleware === null) {
-          // Name refers to a hook-based middleware already installed globally —
-          // it runs through the hook pipeline, nothing to execute per-route.
-          continue;
-        }
-        if (this.strictNamedMiddleware) {
-          resolvedMiddleware = strictNamedMiddleware(resolvedMiddleware);
-        }
-      } else if (typeof mw === 'function') {
-        if ((mw as any)[MIDDLEWARE_FACTORY]) {
-          // A built-in factory passed uncalled — executing it as middleware
-          // would silently misbehave. Fail loudly with the fix.
-          throw new Error(
-            `Built-in middleware factory '${mw.name || 'unknown'}' was passed uncalled in a middleware array. ` +
-              `Call it first: middleware: [factory(options)] — e.g. middleware: [middleware.helmet()].`
-          );
-        }
-        resolvedMiddleware = mw;
-      } else if (mw && typeof mw === 'object' && typeof mw.install === 'function') {
-        // A declared middleware that cannot run must fail the request, not be
-        // silently skipped — it may be an auth guard.
-        throw new Error(
-          `Middleware '${mw.metadata?.name || mw.name || 'unknown'}' is a hook-based MiddlewareInterface and cannot run per-route. ` +
-            `Install it globally with app.use(...) instead of listing it in a middleware array.`
-        );
-      } else {
-        throw new Error(`Invalid module middleware entry of type ${typeof mw}`);
-      }
-
-      // Execute the middleware
-      try {
-        await new Promise<void>((resolve, reject) => {
-          let settled = false;
-          const done = () => {
-            if (!settled) {
-              settled = true;
-              if (typeof (res as any).removeListener === 'function') {
-                (res as any).removeListener('finish', done);
-              }
-              resolve();
-            }
-          };
-
-          // Middleware may legitimately end the response instead of calling
-          // next() (auth denial, rate limit, CORS preflight). Resolve on finish
-          // so a sync middleware that responds without next() cannot hang the
-          // request.
-          if (typeof (res as any).once === 'function') {
-            (res as any).once('finish', done);
-          } else if (typeof (res as any).on === 'function') {
-            (res as any).on('finish', done);
+        if (typeof mw === 'string') {
+          resolvedMiddleware = await this.resolveNamedMiddleware(mw, middlewareManager);
+          if (resolvedMiddleware === null) {
+            // Name refers to a hook-based middleware already installed globally —
+            // it runs through the hook pipeline, nothing to execute per-route.
+            continue;
           }
+          if (this.strictNamedMiddleware) {
+            resolvedMiddleware = strictNamedMiddleware(resolvedMiddleware);
+          }
+        } else if (typeof mw === 'function') {
+          if ((mw as any)[MIDDLEWARE_FACTORY]) {
+            // A built-in factory passed uncalled — executing it as middleware
+            // would silently misbehave. Fail loudly with the fix.
+            throw new Error(
+              `Built-in middleware factory '${mw.name || 'unknown'}' was passed uncalled in a middleware array. ` +
+                `Call it first: middleware: [factory(options)] — e.g. middleware: [middleware.helmet()].`
+            );
+          }
+          resolvedMiddleware = mw;
+        } else if (mw && typeof mw === 'object' && typeof mw.install === 'function') {
+          // A declared middleware that cannot run must fail the request, not be
+          // silently skipped — it may be an auth guard.
+          throw new Error(
+            `Middleware '${mw.metadata?.name || mw.name || 'unknown'}' is a hook-based MiddlewareInterface and cannot run per-route. ` +
+              `Install it globally with app.use(...) instead of listing it in a middleware array.`
+          );
+        } else {
+          throw new Error(`Invalid module middleware entry of type ${typeof mw}`);
+        }
 
-          const fail = (error: unknown) => {
-            if (!settled) {
-              settled = true;
-              if (typeof (res as any).removeListener === 'function') {
-                (res as any).removeListener('finish', done);
-              }
-              reject(error);
-            }
-          };
+        // Execute the middleware
+        try {
+          const kept = keptSince(res, entered);
+          const step = new Step(decidesContext(resolvedMiddleware), kept);
+          const next = nextOf(step, res);
+          let result: any;
+          try {
+            result =
+              kept === undefined
+                ? resolvedMiddleware(req, res, next)
+                : callInKeptContext(res, kept, atNextOf(step), resolvedMiddleware, req, res, next);
+          } catch (error) {
+            step.settle(failureOf(error));
+          }
+          step.returned(res, kept === undefined);
 
           // The standard (req, res, next) contract: next(err) aborts the chain
           // and goes to the error path. It must never reach the handler - that
           // is how a guard denies a request.
-          // Where it is called is where the rest runs, unless a plain callback
-          // calls it later.
-          let decides = true;
-          const next = (err?: unknown) => {
-            if (!settled && decides) keepAsyncContext(req);
-            if (isNextError(err)) fail(err);
-            else done();
-          };
-
-          const result = callInAsyncContext(req, () => settled, resolvedMiddleware, req, res, next);
-
-          // Handle async middleware
-          if (result && typeof result.then === 'function') {
-            result.then(() => done(), fail);
-          } else {
-            decides = false;
+          //
+          // Middleware may legitimately end the response instead of calling next()
+          // (auth denial, rate limit, CORS preflight). Then it is done at once, or as
+          // the promise it has returned settles or the response is finished: there may
+          // be work behind the reply, and a serverless platform stops when this is over.
+          const later = isPromise(result) ? result : undefined;
+          const over =
+            answeredForGood(res) && (later === undefined || (res as any).writableFinished === true);
+          if (step.settled || over) later?.then(undefined, () => {});
+          else {
+            // (Only once it has responded: it may still be at it.)
+            const finished = () => {
+              if (answered(res)) step.settle(undefined);
+            };
+            if (typeof (res as any).once === 'function') (res as any).once('finish', finished);
+            else if (typeof (res as any).on === 'function') (res as any).on('finish', finished);
+            const settled = settledLater(step, later);
+            // A serverless response is not finished before this returns. It says when it
+            // has been answered.
+            const { answeredOr } = res as any;
+            const bySaying = later === undefined && typeof answeredOr === 'function';
+            await (bySaying ? answeredOr.call(res, settled) : settled);
+            if (typeof (res as any).removeListener === 'function') {
+              (res as any).removeListener('finish', finished);
+            }
           }
-        });
+          if (step.error !== undefined) throw step.error;
 
-        // Check if response was sent
-        if (res.headersSent) {
-          return false; // Stop execution
+          // Check if it has answered
+          if (answered(res)) {
+            return false; // Stop execution
+          }
+        } catch (error: any) {
+          this.logger.error(`Module middleware error: ${error.message}`, 'ModuleMiddleware', {
+            middleware: typeof mw === 'string' ? mw : mw.name || 'anonymous',
+            stack: error.stack,
+          });
+          // Let error propagate
+          throw error;
         }
-      } catch (error: any) {
-        this.logger.error(`Module middleware error: ${error.message}`, 'ModuleMiddleware', {
-          middleware: typeof mw === 'string' ? mw : mw.name || 'anonymous',
-          stack: error.stack,
-        });
-        // Let error propagate
-        throw error;
       }
+      return true; // Continue to handler
+    } finally {
+      handedOver(res, entered, held);
     }
-
-    return true; // Continue to handler
   }
 
   // routing.strictMiddleware is on and a module was loaded: a middleware a

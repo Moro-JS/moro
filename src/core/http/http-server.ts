@@ -22,7 +22,20 @@ import {
   type ProxyTrust,
 } from './utils/trust-proxy.js';
 import { dispatchMiddleware, WAIT_FOR_NEXT } from './utils/middleware-dispatch.js';
-import { inAsyncContext, inOwnAsyncContext } from './utils/async-context.js';
+import {
+  AsyncContext,
+  behindReply,
+  contextAfterWaiting,
+  goOn,
+  heldAtReply,
+  inContext,
+  inOwnAsyncContext,
+  keptContext,
+  markContext,
+  takeHeld,
+  trackContextsAtFirst,
+  type Held,
+} from './utils/async-context.js';
 import { parseRawQueryString } from './utils/query-parser.js';
 import {
   attachmentDisposition,
@@ -42,6 +55,8 @@ import {
 } from '../../types/http.js';
 import { PathMatcher, literalPathPattern } from '../routing/path-matcher.js';
 import { ObjectPoolManager } from '../pooling/object-pool-manager.js';
+import { answered, answeredForError } from './utils/answered.js';
+import { hasRequestHooks, hasResponseHooks } from '../utilities/hooks.js';
 
 const NOT_IMPLEMENTED_BUFFER = Buffer.from(NOT_IMPLEMENTED_BODY);
 
@@ -204,6 +219,20 @@ function peerIsTrusted(req: { socket?: any }, trust: ProxyTrust): boolean {
 }
 
 export class MoroIncomingMessage extends http.IncomingMessage {
+  /**
+   * @internal The application has cut the connection. (Node calls it as well: once the
+   * body has been read, which cuts nothing; when somebody stops reading it, having
+   * taken the socket away first, so the reply can still go out; and when the client
+   * has gone, with an error of its own.)
+   */
+  declare _cut: boolean | undefined;
+  override destroy(error?: Error): this {
+    const cuts = !!this.socket && (!this.readableEnded || !this.complete);
+    const gone = (error as NodeJS.ErrnoException | undefined)?.code === 'ECONNRESET';
+    if (cuts && !gone) this._cut = true;
+    return super.destroy(error);
+  }
+
   /** Bound on the per-server subclass prototype - no per-request write needed */
   declare _server: MoroHttpServer;
 
@@ -511,6 +540,59 @@ export class MoroServerResponse extends http.ServerResponse {
 
   _locals: Record<string, any> | undefined = undefined;
 
+  // A reply has been given (utils/answered): one that is under way, or one that
+  // was written or ended after the client had gone, of which Node keeps no head.
+  // And whoever cuts the connection has answered as well.
+  private _given: boolean | object = false;
+  get _answering(): boolean | object {
+    return this.writableEnded || (this.req as MoroIncomingMessage)?._cut === true || this._given;
+  }
+  set _answering(value: boolean | object) {
+    this._given = value;
+  }
+  /** A body is being compressed on the threadpool, for a reply given in full */
+  declare _compressing: boolean | undefined;
+
+  // A stream piped into the response is its reply
+  override emit(event: any, ...args: any[]): boolean {
+    if (event === 'pipe' && this._given !== true) this._given = args[0] ?? true;
+    // (That comes as well when the client has gone: what was given stays given.)
+    else if (event === 'unpipe' && this._given === args[0]) this._given = this.destroyed;
+    return super.emit(event, ...args);
+  }
+
+  // (Node does not call it for a client that has gone.)
+  override destroy(error?: Error): this {
+    this._given = true;
+    return super.destroy(error);
+  }
+
+  override write(...args: any[]): boolean {
+    if (this.destroyed) this._given = true;
+    return (super.write as (...args: any[]) => boolean)(...args);
+  }
+
+  /**
+   * @internal What was held as the reply was ended (heldAtReply()); null until then,
+   * when somebody wants to know (the response hooks). A pipelined request may be
+   * answered before the one ahead of it: its reply is sent, and 'finish' comes, out of
+   * the end of that one.
+   */
+  _replied: Held | null = undefined;
+  override end(...args: any[]): this {
+    // Behind a json() that is still at it: what that sends is the reply
+    if (this._compressing === true && !this.headersSent) {
+      const [data] = args;
+      if (data === undefined || data === null || typeof data === 'function') {
+        const callback = args.find(arg => typeof arg === 'function');
+        if (callback !== undefined) this.once('finish', callback);
+        return this;
+      }
+    }
+    if (this._replied === null) this._replied = heldAtReply(this);
+    return (super.end as (...args: any[]) => this)(...args);
+  }
+
   get locals(): Record<string, any> {
     let l = this._locals;
     if (l === undefined) {
@@ -575,8 +657,10 @@ export class MoroServerResponse extends http.ServerResponse {
             return;
           }
         }
+        this._answering = this._compressing = true;
         compressors()
           .gzip(buffer)
+          .finally(() => (this._compressing = false))
           .then(compressed => {
             if (this.headersSent) return;
             this.writeHead(this.statusCode || 200, {
@@ -625,8 +709,10 @@ export class MoroServerResponse extends http.ServerResponse {
             return;
           }
         }
+        this._answering = this._compressing = true;
         compressors()
           .deflate(buffer)
+          .finally(() => (this._compressing = false))
           .then(compressed => {
             if (this.headersSent) return;
             this.writeHead(this.statusCode || 200, {
@@ -761,6 +847,7 @@ export class MoroServerResponse extends http.ServerResponse {
 
   async sendFile(filePath: string, options?: SendFileOptions): Promise<void> {
     if (this.headersSent) return;
+    this._answering = true;
 
     // True once this call has written the file's own headers
     let described = false;
@@ -842,6 +929,12 @@ export class MoroServerResponse extends http.ServerResponse {
         this.end();
         return;
       }
+      // (Of a client that has gone by now there is no 'close' to wait for)
+      const body = this._bodyStream();
+      if ((body as any).destroyed) {
+        await handle.close();
+        return;
+      }
       await new Promise<void>(resolve => {
         const stream = handle.createReadStream({ start: 0, end: stats.size - 1 });
         let settled = false;
@@ -858,7 +951,7 @@ export class MoroServerResponse extends http.ServerResponse {
           done();
         });
         this.once('close', done); // client went away, or the response finished
-        stream.pipe(this._bodyStream());
+        stream.pipe(body);
       });
     } catch {
       if (!this.headersSent) {
@@ -1338,7 +1431,10 @@ export class MoroHttpServer {
       ...(limits?.maxHeaderSize && { maxHeaderSize: limits.maxHeaderSize }),
     };
 
-    const onRequest = inOwnAsyncContext(this.handleRequest.bind(this)) as any;
+    const onRequest = inOwnAsyncContext(
+      this.handleRequest.bind(this) as (req: IncomingMessage, res: ServerResponse) => unknown,
+      req => req.socket
+    ) as any;
     if (options?.ssl) {
       // In-process HTTPS. The https ServerOptions extends the http one, so the
       // IncomingMessage/ServerResponse subclass injection carries over.
@@ -1619,23 +1715,18 @@ export class MoroHttpServer {
       httpReq.method === MoroHttpServer.METHOD_POST ||
       httpReq.method === MoroHttpServer.METHOD_PUT ||
       httpReq.method === MoroHttpServer.METHOD_PATCH;
-    const hookManager = this.hookManager;
-    const hasHooks = !!(
-      hookManager &&
-      (hookManager.hasHooks === undefined ||
-        hookManager.hasHooks('request') ||
-        hookManager.hasHooks('response'))
-    );
+    const hasHooks = hasRequestHooks(this.hookManager) || hasResponseHooks(this.hookManager);
 
-    if (needsBody || hasHooks || this.globalMiddleware.length > 0) {
-      // Slow path: real awaits ahead (body parse / hooks / middleware).
+    if (needsBody || hasHooks) {
+      // Slow path: real awaits ahead (body parse / hooks).
       // Errors are fully handled inside - the returned promise never rejects.
       void this.handleRequestSlow(httpReq, httpRes, req, needsBody, hasHooks);
       return;
     }
 
-    // FAST PATH - no promises unless the route handler itself is async
-    this.routeRequest(httpReq, httpRes, req);
+    // FAST PATH - no promises unless a middleware or the route handler is async
+    if (this.globalMiddleware.length > 0) this.handleHooked(httpReq, httpRes, req);
+    else this.routeRequest(httpReq, httpRes, req);
   }
 
   // The routing of a request, once the global middleware has let it through:
@@ -1655,7 +1746,7 @@ export class MoroHttpServer {
           if (typeof (handled as any).then === 'function') {
             (handled as Promise<boolean>).then(
               wasHandled => {
-                if (!wasHandled && !httpRes.headersSent) {
+                if (!wasHandled && !answered(httpRes)) {
                   try {
                     this.dispatchLegacyRoute(httpReq, httpRes, req);
                   } catch (error) {
@@ -1668,7 +1759,7 @@ export class MoroHttpServer {
           }
           return;
         }
-        if (httpRes.headersSent) return;
+        if (answered(httpRes)) return;
       }
 
       this.dispatchLegacyRoute(httpReq, httpRes, req);
@@ -1677,8 +1768,8 @@ export class MoroHttpServer {
     }
   }
 
-  // Full async pipeline for requests that need it: bodied methods, hook
-  // consumers, and apps with global middleware.
+  // Full async pipeline for requests that need it: bodied methods and hook
+  // consumers.
   private async handleRequestSlow(
     httpReq: HttpRequest & MoroIncomingMessage,
     httpRes: HttpResponse & MoroServerResponse,
@@ -1686,53 +1777,93 @@ export class MoroHttpServer {
     needsBody: boolean,
     hasHooks: boolean
   ): Promise<void> {
+    const behind = hasHooks && hasResponseHooks(this.hookManager);
+    if (behind) markContext(httpRes);
+    // The async context to go on in behind the waits (utils/async-context)
+    let own: AsyncContext | undefined;
     try {
       if (needsBody) {
-        httpReq.body = await this.parseBody(req);
+        const body = this.parseBody(req);
+        own = contextAfterWaiting();
+        httpReq.body = await body;
       }
 
-      if (hasHooks) {
-        await this.hookManager.execute('request', {
-          request: httpReq,
-          response: httpRes,
-        });
-
-        // Post-response hooks (session persistence, auth session refresh,
-        // CDN invalidation) run after the response is flushed, off the
-        // request's critical path.
-        if (this.hookManager.hasHooks === undefined || this.hookManager.hasHooks('response')) {
-          httpRes.once('finish', () => {
-            void Promise.resolve(
-              this.hookManager.execute('response', { request: httpReq, response: httpRes })
-            ).catch((error: any) =>
-              this.logger?.error?.(`Response hook error: ${error?.message || error}`, 'Hooks')
-            );
+      if (behind) httpRes._replied = null;
+      if (hasHooks && hasRequestHooks(this.hookManager)) {
+        try {
+          const hooked = inContext(own, this.hookManager.execute, this.hookManager, 'request', {
+            request: httpReq,
+            response: httpRes,
           });
+          own ??= contextAfterWaiting();
+          await hooked;
+        } finally {
+          // (one of them may have registered the first)
+          if (behind || hasResponseHooks(this.hookManager)) {
+            inContext(own, this.runResponseHooks, this, httpReq, httpRes);
+          }
         }
-      }
+      } else if (behind) inContext(own, this.runResponseHooks, this, httpReq, httpRes);
+      inContext(own, this.handleHooked, this, httpReq, httpRes, req);
+    } catch (error) {
+      await inContext(own, this.onRequestError, this, error, httpReq, httpRes, req);
+    }
+  }
 
-      // A request hook may answer the request itself (rate limiting, auth
-      // rejection). Registration of the response hooks above still stands.
-      if (httpRes.headersSent) return;
+  // Behind the request hooks, whatever they did: the response hooks (session
+  // persistence, auth session refresh, CDN invalidation) run once the reply is
+  // flushed, off the request's critical path - in the async context it was ended
+  // in. When a request hook has given the reply, that may have been already.
+  private runResponseHooks(
+    httpReq: HttpRequest & MoroIncomingMessage,
+    httpRes: HttpResponse & MoroServerResponse
+  ): void {
+    const first = takeHeld();
+    const hooks = () =>
+      void Promise.resolve(
+        this.hookManager.execute('response', { request: httpReq, response: httpRes })
+      ).catch((error: any) =>
+        this.logger?.error?.(`Response hook error: ${error?.message || error}`, 'Hooks')
+      );
+    const run = () => behindReply(httpRes, httpRes._replied ?? undefined, first, hooks);
+    if (httpRes.writableFinished) run();
+    else httpRes.once('finish', run);
+  }
 
-      // executeMiddleware returns undefined when the whole chain completed
-      // synchronously, so a sync chain costs zero promise allocations.
-      if (this.globalMiddleware.length > 0) {
-        const mwResult = this.executeMiddleware(this.globalMiddleware, httpReq, httpRes);
-        if (mwResult) await mwResult;
-      }
+  // A request whose body is there and whose hooks have seen it: the global
+  // middleware chain, then the routing. Never throws.
+  private handleHooked(
+    httpReq: HttpRequest & MoroIncomingMessage,
+    httpRes: HttpResponse & MoroServerResponse,
+    req: IncomingMessage
+  ): void {
+    // A request hook may have answered the request itself (rate limiting, auth
+    // rejection)
+    if (answered(httpRes)) return;
 
+    // What comes behind the chain runs in the async context a middleware called
+    // next() in, if that was one of its own (utils/async-context).
+    const fail = (error: unknown) =>
+      void goOn(httpRes, undefined, this.onRequestError, this, error, httpReq, httpRes, req);
+    const route = () => {
       // If middleware handled the request, don't continue
-      if (httpRes.headersSent) {
+      if (answered(httpRes)) return;
+      goOn(httpRes, undefined, this.routeRequest, this, httpReq, httpRes, req);
+    };
+
+    // executeMiddleware returns undefined when the whole chain completed
+    // synchronously, so a sync chain costs zero promise allocations.
+    let chain: void | Promise<void> = undefined;
+    if (this.globalMiddleware.length > 0) {
+      try {
+        chain = this.executeMiddleware(this.globalMiddleware, httpReq, httpRes);
+      } catch (error) {
+        fail(error);
         return;
       }
-
-      // What comes after the middleware runs in the async context the last of
-      // them called next() in (utils/async-context), the error path included.
-      inAsyncContext(httpReq, this.routeRequest, this, httpReq, httpRes, req);
-    } catch (error) {
-      await inAsyncContext(httpReq, this.onRequestError, this, error, httpReq, httpRes, req);
     }
+    if (chain) chain.then(route, fail);
+    else route();
   }
 
   // Legacy direct-route table dispatch + 404 fallback. Synchronous; async
@@ -1791,19 +1922,20 @@ export class MoroHttpServer {
     };
 
     // Execute middleware chain - EARLY EXIT if no route middleware
+    const entered = keptContext(httpRes);
     if (route.middleware.length > 0) {
       const mwResult = this.executeMiddleware(route.middleware, httpReq, httpRes);
       if (mwResult) {
         mwResult.then(
-          () => inAsyncContext(httpReq, runHandler, undefined),
+          () => goOn(httpRes, entered, runHandler, undefined),
           error =>
-            void inAsyncContext(httpReq, this.onRequestError, this, error, httpReq, httpRes, req)
+            void goOn(httpRes, entered, this.onRequestError, this, error, httpReq, httpRes, req)
         );
         return;
       }
     }
 
-    inAsyncContext(httpReq, runHandler, undefined);
+    goOn(httpRes, entered, runHandler, undefined);
   }
 
   // Shared error handling for all request paths (sync throw, slow-path catch,
@@ -1828,6 +1960,7 @@ export class MoroHttpServer {
       );
     }
 
+    answeredForError(httpRes); // (lets go of a stream that has brought nothing)
     try {
       // Debug: Log the actual error and where it came from
       this.logger.debug('Request error details', 'RequestHandler', {
@@ -1863,7 +1996,7 @@ export class MoroHttpServer {
           if (handlerResult && typeof (handlerResult as any).then === 'function') {
             await handlerResult;
           }
-          if (httpRes.headersSent) return;
+          if (answered(httpRes)) return;
         } catch (handlerErr) {
           this.logger.error('Error handler itself threw', 'RequestHandler', {
             error: handlerErr instanceof Error ? handlerErr.message : String(handlerErr),
@@ -2230,6 +2363,7 @@ export class MoroHttpServer {
       callback = host;
       host = undefined;
     }
+    this.server.once('close', trackContextsAtFirst());
 
     const backlog = this.listenBacklog;
     if (host && backlog) {

@@ -3,6 +3,7 @@ import { RuntimeAdapter, RuntimeType, RuntimeHttpResponse } from '../../types/ru
 import { HttpRequest, HttpResponse, Middleware } from '../../types/http.js';
 import { createFrameworkLogger } from '../logger/index.js';
 import { serializeCookie, clearCookieOptions } from '../http/http-server.js';
+import { behindReply, heldAtReply, takeHeld, type Held } from '../http/utils/async-context.js';
 import { dispatchMiddleware, WAIT_UNLESS_ANSWERED } from '../http/utils/middleware-dispatch.js';
 import { parseRawQueryString } from '../http/utils/query-parser.js';
 
@@ -62,6 +63,9 @@ class PortableResponse implements RuntimeHttpResponse {
   headers: Record<string, string> = {};
   body: any = null;
   headersSent = false;
+  // What was held as it was answered (heldAtReply()), for the response hooks (null
+  // until then, when there are any) and for what listens to 'finish' and 'close'
+  _replied: Held | null = undefined;
   // Set while something waits for this response to be answered (answeredOr)
   private waitingForAnswer: (() => void) | undefined = undefined;
   // Event listeners, by event name; undefined until the first on()
@@ -167,6 +171,9 @@ class PortableResponse implements RuntimeHttpResponse {
 
   private answered(): void {
     this.headersSent = true;
+    if (this._replied === null || this.eventListeners !== undefined) {
+      this._replied ??= heldAtReply(this);
+    }
     const waiting = this.waitingForAnswer;
     if (waiting !== undefined) {
       this.waitingForAnswer = undefined;
@@ -250,7 +257,7 @@ class PortableResponse implements RuntimeHttpResponse {
     if (this.eventListeners === undefined) return;
     for (const event of ['finish', 'close']) {
       try {
-        this.emit(event);
+        behindReply(this, this._replied ?? undefined, takeHeld(), () => this.emit(event));
       } catch (error) {
         runtimeLogger.error(
           `Response '${event}' listener failed: ${error instanceof Error ? error.message : String(error)}`,

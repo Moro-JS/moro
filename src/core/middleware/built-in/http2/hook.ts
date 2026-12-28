@@ -1,5 +1,6 @@
 // HTTP/2 Hook Integration
 import { Http2PushCore, Http2PushOptions } from './core.js';
+import { answered } from '../../../http/utils/answered.js';
 
 /**
  * Register HTTP/2 hooks with the hook manager
@@ -12,7 +13,7 @@ export function registerHttp2Hooks(hookManager: any, options: Http2PushOptions =
     const { request, response } = context;
 
     // A request that has already been answered is finished
-    if (!request || !response || response.headersSent) {
+    if (!request || !response || answered(response)) {
       return;
     }
 

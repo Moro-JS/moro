@@ -5,8 +5,24 @@
 // events ('finish'/'close'/'drain') that stream-oriented middleware needs.
 //
 // Transport-neutral; used by the Moro engine adapter (moro-engine-server.ts).
+//
+// Not to be extended by a class of which an object is made for every request: such
+// a class takes its methods with emitsEvents() instead, and has `_events` as a field
+// of its own. V8 makes an object of a class that extends another one in a call, one
+// of a class by itself in place: for a small request that was 7% of all there was
+// to do.
+export type Listeners = Record<string, Array<(...args: any[]) => void>>;
+
+/** Gives a class the methods of LazyEventEmitter, those it has itself excepted. */
+export function emitsEvents(of: { prototype: object }): void {
+  const methods = Object.getOwnPropertyDescriptors(LazyEventEmitter.prototype);
+  for (const [name, method] of Object.entries(methods)) {
+    if (!Object.hasOwn(of.prototype, name)) Object.defineProperty(of.prototype, name, method);
+  }
+}
+
 export class LazyEventEmitter {
-  _events: Record<string, Array<(...args: any[]) => void>> | null = null;
+  _events: Listeners | null = null;
 
   on(event: string, listener: (...args: any[]) => void): this {
     const events = (this._events ??= {});
@@ -48,7 +64,12 @@ export class LazyEventEmitter {
     return this.on(event, wrapper);
   }
 
+  /** @internal A stream is piped into it, or (undefined) no longer is */
+  _pipedInto(_source: object | undefined): void {}
+
   emit(event: string, ...args: any[]): boolean {
+    if (event === 'pipe') this._pipedInto(args[0]);
+    else if (event === 'unpipe') this._pipedInto(undefined);
     const listeners = this._events?.[event];
     if (!listeners || listeners.length === 0) {
       // Node EventEmitter contract: an unhandled 'error' event throws instead

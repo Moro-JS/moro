@@ -170,7 +170,7 @@ app.use(requireApiKey); // function middleware: stage 2
 app.use(middleware.cors()); // hook: stage 1, runs first
 ```
 
-Every request hook runs for every request, also after one of them has answered it. The built-in ones then leave the request alone (no CSP or CDN header, no session, no cache lookup, no GraphQL execution); the rate limiter still counts a request that a hook registered ahead of it answered, such as an auth `401`.
+Every request hook runs for every request, also after one of them has answered it. The built-in ones then leave the request alone (no CSP or CDN header, no session, no cache lookup, no GraphQL execution); the rate limiter still counts a request that a hook registered ahead of it answered, such as an auth `401`. `response` hooks run for these replies as for any other.
 
 What a route declares is ordered for you (rate limiting before auth, auth before the cache), so put a guard that must come before caching or rate limiting on the route with `.auth()` or `.before()`, or register it with `app.hooks.before('request', ...)`.
 

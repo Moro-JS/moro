@@ -2,6 +2,7 @@
 import { MiddlewareInterface, HookContext } from '../../../../types/hooks.js';
 import { createFrameworkLogger } from '../../../logger/index.js';
 import { AuthCore, type AuthMiddlewareOptions } from './core.js';
+import { answered } from '../../../http/utils/answered.js';
 
 const logger = createFrameworkLogger('AuthMiddleware');
 
@@ -84,7 +85,7 @@ export const auth = (options: AuthMiddlewareOptions = {}): MiddlewareInterface =
         const req = context.request as any;
         const res = context.response as any;
         // Answered by a hook that ran before this one: nothing left to do
-        if (res && res.headersSent) return;
+        if (res && answered(res)) return;
 
         if (core.isAuthRoute(req)) {
           // Mounted on an app, the sign-in routes are answered further on, in

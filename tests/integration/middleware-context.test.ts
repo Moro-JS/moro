@@ -1,9 +1,10 @@
 // @ts-nocheck
-// Integration - what comes after a middleware runs in the async context its
-// next() was called in: AsyncLocalStorage's run(value, next) is there for the
-// next middleware, the handler and the error handler, as in Express, wherever
-// the middleware is registered and whichever server is serving. Up to 1.9.8 it
-// ended with the middleware, and so did an enterWith() behind an await.
+// Integration - a next() that is called while its middleware runs says in which
+// async context the rest of the request runs: AsyncLocalStorage's
+// run(value, next) is there for the next middleware, the handler and the error
+// handler, as in Express, wherever the middleware is registered and whichever
+// server is serving. A next() that comes later has no say: it may come in the
+// context of another request.
 import { describe, it, expect, afterEach } from '@jest/globals';
 import { AsyncLocalStorage, AsyncResource } from 'async_hooks';
 import * as http from 'http';
@@ -87,32 +88,62 @@ const SERVERS: Record<string, Start> = {
 };
 
 // ---- The ways a middleware can give the rest of its request a value ----
-const WAYS: Record<string, (s: AsyncLocalStorage<any>, value: string) => any> = {
-  'run(value, next)': (s, value) => (_q, _r, next) => s.run(value, next),
-  'run(value, () => next())': (s, value) => (_q, _r, next) => {
-    s.run(value, () => next());
-  },
-  'run(value, next) behind an await': (s, value) => async (_q, _r, next) => {
-    await pause();
-    s.run(value, next);
-  },
-  'an await inside run()': (s, value) => (_q, _r, next) =>
-    s.run(value, async () => {
+// and whether the rest gets it
+type Way = [boolean, (s: AsyncLocalStorage<any>, value: string) => any];
+const WAYS: Record<string, Way> = {
+  'run(value, next)': [true, (s, value) => (_q, _r, next) => s.run(value, next)],
+  'run(value, () => next())': [
+    true,
+    (s, value) => (_q, _r, next) => {
+      s.run(value, () => next());
+    },
+  ],
+  'run(value, next) in an async function': [
+    true,
+    (s, value) => async (_q, _r, next) => {
+      s.run(value, next);
+      await pause();
+    },
+  ],
+  'enterWith(value), next()': [
+    true,
+    (s, value) => (_q, _r, next) => {
+      s.enterWith(value);
+      next();
+    },
+  ],
+  'next(), enterWith(value)': [
+    true,
+    (s, value) => (_q, _r, next) => {
+      next();
+      s.enterWith(value);
+    },
+  ],
+  'enterWith(value), and next() behind an await': [
+    true,
+    (s, value) => async (_q, _r, next) => {
+      s.enterWith(value);
       await pause();
       next();
-    }),
-  'run(value, next) in a then()': (s, value) => (_q, _r, next) =>
-    pause().then(() => s.run(value, next)),
-  'enterWith(value), next()': (s, value) => (_q, _r, next) => {
-    s.enterWith(value);
-    next();
-  },
-  'enterWith(value) behind an await': (s, value) => async (_q, _r, next) => {
-    await pause();
-    s.enterWith(value);
-    next();
-  },
-  nothing: () => (_q, _r, next) => next(),
+    },
+  ],
+  // Later: no say
+  'run(value, next) behind an await': [
+    false,
+    (s, value) => async (_q, _r, next) => {
+      await pause();
+      s.run(value, next);
+    },
+  ],
+  'enterWith(value) behind an await': [
+    false,
+    (s, value) => async (_q, _r, next) => {
+      await pause();
+      s.enterWith(value);
+      next();
+    },
+  ],
+  nothing: [false, () => (_q, _r, next) => next()],
 };
 
 // ---- The places a middleware can be registered in ----
@@ -180,6 +211,34 @@ const PLACES: Record<string, [path: string, put: Put]> = {
         .handler(handler);
     },
   ],
+  'app.use(fn), and a module': [
+    '/api/v1.0.0/ctx/x',
+    (app, [first, ...middleware], handler) => {
+      app.use(first);
+      return app.loadModule(
+        defineModule({
+          name: 'ctx',
+          version: '1.0.0',
+          middleware,
+          routes: [{ method: 'GET', path: '/x', handler }],
+        })
+      );
+    },
+  ],
+  'app.use(fn), a module, and its route': [
+    '/api/v1.0.0/ctx/x',
+    (app, [first, second, ...middleware], handler) => {
+      app.use(first);
+      return app.loadModule(
+        defineModule({
+          name: 'ctx',
+          version: '1.0.0',
+          middleware: [second],
+          routes: [{ method: 'GET', path: '/x', middleware, handler }],
+        })
+      );
+    },
+  ],
   'a module': [
     '/api/v1.0.0/ctx/x',
     (app, middleware, handler) =>
@@ -214,7 +273,7 @@ for (const [server, start] of Object.entries(SERVERS)) {
       // Two middleware that set a storage each, the way the request says, and one
       // that looks
       const set = (s: AsyncLocalStorage<string>, name: string) => (req: any, res: any, next: any) =>
-        WAYS[req.headers[`x-${name}`]](s, `${name}-${req.headers['x-id']}`)(req, res, next);
+        WAYS[req.headers[`x-${name}`]][1](s, `${name}-${req.headers['x-id']}`)(req, res, next);
       const look = (req: any, _res: any, next: any) => {
         req.seen = { next: both() };
         next();
@@ -236,10 +295,7 @@ for (const [server, start] of Object.entries(SERVERS)) {
       let id = 0;
       const check = async ([a, b]: string[]) => {
         const mine = `${++id}`;
-        const want = [
-          a === 'nothing' ? null : `one-${mine}`,
-          b === 'nothing' ? null : `two-${mine}`,
-        ];
+        const want = [WAYS[a][0] ? `one-${mine}` : null, WAYS[b][0] ? `two-${mine}` : null];
         const got = await ask(path, { 'x-one': a, 'x-two': b, 'x-id': mine });
         expect({ a, b, ...got }).toEqual({ a, b, now: want, later: want });
       };
@@ -273,7 +329,7 @@ for (const [server, start] of Object.entries(SERVERS)) {
         req.path === '/passed-on'
           ? user.run('somebody else', () => next(new Error('no')))
           : req.path === '/thrown'
-            ? pause().then(() => Promise.reject(new Error('no')))
+            ? pause().then(() => user.run('somebody else', () => Promise.reject(new Error('no'))))
             : next()
       );
       // (an error middleware looks, and passes the error on)
@@ -319,37 +375,361 @@ for (const [server, start] of Object.entries(SERVERS)) {
 
     // A driver runs its callbacks in the context of whoever opened the
     // connection. In Express the rest of the request then has that one's user.
-    it('is not in the context of another request that a callback comes in', async () => {
+    it.each([
+      ['a callback', (query: any) => (_q: any, _r: any, next: any) => void query(() => next())],
+      [
+        'a callback a promise is waiting for',
+        (query: any) => (_q: any, _r: any, next: any) =>
+          new Promise<void>(resolve => query(() => (next(), resolve()))),
+      ],
+      [
+        'a callback an async function is waiting for',
+        (query: any) => async (_q: any, _r: any, next: any) => {
+          await new Promise<void>(resolve => query(() => (next(), resolve())));
+        },
+      ],
+    ])('is not in the context of another request that %s comes in', async (_name, ask4) => {
+      for (const enter of ['run', 'enterWith']) {
+        const user = new AsyncLocalStorage<string>();
+        const { app, listen } = await start();
+        let connection: AsyncResource | undefined;
+        const query = (done: () => void) => {
+          const { runInAsyncScope } = (connection ??= new AsyncResource('CONNECTION'));
+          setTimeout(() => runInAsyncScope.call(connection, done), 1);
+        };
+        app.use((req: any, _res: any, next: any) => {
+          if (enter === 'run') return user.run(req.headers['x-user'], next);
+          user.enterWith(req.headers['x-user']);
+          next();
+        });
+        app.use(ask4(query));
+        app.get('/x', () => ({ user: user.getStore() ?? 'nobody' }));
+        app
+          .get('/route')
+          .before(ask4(query))
+          .handler(() => ({ user: user.getStore() ?? 'nobody' }));
+        const ask = await listen();
+        for (const path of ['/x', '/route']) {
+          expect(await ask(path, { 'x-user': 'ann' })).toEqual({ user: 'ann' });
+          expect(await ask(path, { 'x-user': 'bob' })).toEqual({ user: 'bob' });
+          expect(await ask(path)).toEqual({ user: 'nobody' });
+        }
+      }
+    });
+
+    it('gets what is found out later through what is stored at first', async () => {
+      const context = new AsyncLocalStorage<any>();
+      const { app, listen } = await start();
+      app.use((_req: any, _res: any, next: any) => context.run({}, next));
+      app.use(async (req: any, _res: any, next: any) => {
+        await pause();
+        context.getStore().user = req.headers['x-user'];
+        next();
+      });
+      app.get('/x', () => ({ user: context.getStore().user ?? 'nobody' }));
+      const ask = await listen();
+      const users = ['ann', undefined, 'bob', undefined];
+      const seen = await Promise.all(users.map(u => ask('/x', u ? { 'x-user': u } : {})));
+      expect(seen.map(s => s.user)).toEqual(users.map(u => u ?? 'nobody'));
+    });
+
+    // Whatever else is stored: what the phases of a route enter themselves
+    it.each(['run', 'enterWith', 'nothing'])(
+      "keeps what a route's validator stores, behind a middleware with %s",
+      async way => {
+        const user = new AsyncLocalStorage<string>();
+        const id = new AsyncLocalStorage<string>();
+        const { app, listen } = await start();
+        app.use((req: any, _res: any, next: any) => {
+          req.auth = { isAuthenticated: true, user: { id: 1 } };
+          if (way === 'run') return id.run('1', next);
+          if (way === 'enterWith') id.enterWith('1');
+          next();
+        });
+        app.route({
+          method: 'GET',
+          path: '/x',
+          auth: { validator: (req: any) => (user.enterWith(req.headers['x-user']), true) },
+          handler: () => ({ user: user.getStore() ?? 'nobody', id: id.getStore() ?? null }),
+        });
+        app.route({
+          method: 'GET',
+          path: '/fails',
+          auth: { validator: (req: any) => (user.enterWith(req.headers['x-user']), true) },
+          handler: () => {
+            id.enterWith('2');
+            throw new Error('no');
+          },
+        });
+        app.setErrorHandler((_e: any, _q: any, res: any) =>
+          res.status(400).json({ user: user.getStore() ?? 'nobody', id: id.getStore() ?? null })
+        );
+        const ask = await listen();
+        const mine = way === 'nothing' ? null : '1';
+        expect(await ask('/x', { 'x-user': 'ann' })).toEqual({ user: 'ann', id: mine });
+        expect(await ask('/fails', { 'x-user': 'ann' })).toEqual({ user: 'ann', id: '2' });
+      }
+    );
+
+    // ... and what those of a module do, each of which the route waits for
+    it.each(['now', 'later'])(
+      "keeps what a module's phases store, behind a middleware that calls next() %s",
+      async when => {
+        const user = new AsyncLocalStorage<string>();
+        const id = new AsyncLocalStorage<string>();
+        const step = new AsyncLocalStorage<string>();
+        const both = () => [id.getStore(), user.getStore(), step.getStore()];
+        const { app, listen } = await start();
+        const seen: any[] = [];
+        app.hooks.after('response', () => void seen.push(both()));
+        app.use(async (_req: any, _res: any, next: any) => {
+          id.enterWith('1');
+          if (when === 'later') await pause();
+          next();
+        });
+        const validator = async (req: any) => {
+          user.enterWith(req.headers['x-user']);
+          await pause();
+          return true;
+        };
+        const handler = async (req: any) => {
+          const now = both();
+          step.enterWith('the handler');
+          await pause();
+          if (req.query.fails) throw new Error(now.join());
+          return { seen: now };
+        };
+        await app.loadModule(
+          defineModule({
+            name: 'ctx',
+            version: '1.0.0',
+            routes: ['/checked', '/limited'].map(path => ({
+              method: 'GET',
+              path,
+              ...(path === '/limited' && { rateLimit: { requests: 100, window: 60_000 } }),
+              auth: { validator },
+              handler,
+            })),
+          } as any)
+        );
+        app.setErrorHandler((err: any, _q: any, res: any) =>
+          res.status(400).json({ seen: err.message.split(','), here: both() })
+        );
+        const ask = await listen();
+        const as = { 'x-user': 'ann' };
+        const all = ['1', 'ann', 'the handler'];
+        for (const path of ['/api/v1.0.0/ctx/checked', '/api/v1.0.0/ctx/limited']) {
+          expect(await ask(path, as)).toEqual({ seen: ['1', 'ann', null] });
+          expect(await ask(`${path}?fails=1`, as)).toEqual({ seen: ['1', 'ann', ''], here: all });
+          for (let i = 0; i < 100 && seen.length < 2; i++) await pause();
+          expect(seen.splice(0)).toEqual([all, all]);
+        }
+      }
+    );
+
+    it('sends a query that waits to be waited for where it was made', async () => {
+      const tenant = new AsyncLocalStorage<string>();
+      const id = new AsyncLocalStorage<string>();
+      const sent: any[] = [];
+      const send = (resolve: any) => {
+        sent.push([id.getStore(), tenant.getStore()]);
+        setTimeout(resolve, 1);
+      };
+      // Of a class of its own (knex), or one that extends Promise (postgres.js)
+      class Lazy extends Promise<void> {
+        static get [Symbol.species]() {
+          return Promise;
+        }
+        then(ok: any, no?: any): any {
+          return new Promise(send).then(ok, no);
+        }
+      }
+      let made = 0;
+      const query = () => (made++ % 2 ? new Lazy(() => {}) : { then: send });
+      const { app, listen } = await start();
+      app.use((_req: any, _res: any, next: any) => id.run('1', next));
+      const asks = (_req: any, _res: any, _next: any) => {
+        tenant.enterWith('acme');
+        return query();
+      };
+      app.use(asks);
+      app.use(asks);
+      const handler = () => ({ tenant: tenant.getStore() ?? null });
+      app.get('/x').before(asks, asks).handler(handler);
+      await app.loadModule(
+        defineModule({
+          name: 'ctx',
+          version: '1.0.0',
+          middleware: [asks, asks],
+          routes: [{ method: 'GET', path: '/x', handler }],
+        })
+      );
+      const ask = await listen();
+      expect(await ask('/x')).toEqual({ tenant: 'acme' });
+      expect(await ask('/api/v1.0.0/ctx/x')).toEqual({ tenant: 'acme' });
+      expect(sent).toEqual(Array.from({ length: 8 }, () => ['1', 'acme']));
+    });
+
+    it.each(['enterWith', 'run'])('is there when a module fails: %s', async way => {
       const user = new AsyncLocalStorage<string>();
       const { app, listen } = await start();
-      let connection: AsyncResource | undefined;
-      const query = (done: () => void) => {
-        connection ??= new AsyncResource('CONNECTION');
-        const { runInAsyncScope } = connection;
-        setTimeout(() => runInAsyncScope.call(connection, done), 1);
-      };
-      app.use((req: any, _res: any, next: any) => user.run(req.headers['x-user'], next));
-      app.use((_req: any, _res: any, next: any) => {
-        query(() => next());
-      });
-      app.get('/x', () => ({ user: user.getStore() ?? 'nobody' }));
+      app.setErrorHandler((err: any, _req: any, res: any) =>
+        res.status(409).json({ error: err.message, for: user.getStore() ?? 'nobody' })
+      );
+      await app.loadModule(
+        defineModule({
+          name: 'ctx',
+          version: '1.0.0',
+          middleware: [
+            (req: any, _res: any, next: any) => {
+              if (way === 'run') return user.run(req.headers['x-user'], next);
+              user.enterWith(req.headers['x-user']);
+              next();
+            },
+            (req: any, _res: any, next: any) =>
+              next(req.path.endsWith('/refused') ? new Error('refused') : undefined),
+          ],
+          routes: ['/refused', '/fails'].map(path => ({
+            method: 'GET',
+            path,
+            handler: async () => {
+              await pause();
+              throw new Error('failed');
+            },
+          })),
+        })
+      );
       const ask = await listen();
-      expect(await ask('/x', { 'x-user': 'ann' })).toEqual({ user: 'ann' });
-      expect(await ask('/x', { 'x-user': 'bob' })).toEqual({ user: 'bob' });
-      expect(await ask('/x')).toEqual({ user: 'nobody' });
+      const at = (path: string) => ask(`/api/v1.0.0/ctx${path}`, { 'x-user': 'ann' });
+      expect(await at('/refused')).toEqual({ error: 'refused', for: 'ann' });
+      expect(await at('/fails')).toEqual({ error: 'failed', for: 'ann' });
+    });
+
+    it('is there in the response hook of a module, whoever answers', async () => {
+      const user = new AsyncLocalStorage<string>();
+      const { app, listen } = await start();
+      const seen: any[] = [];
+      app.hooks.after('response', ({ request }: any) => {
+        seen.push([request.path.split('/').pop(), user.getStore()]);
+      });
+      const answers: any = { object: () => ({ ok: 1 }), null: () => null, number: () => 7 };
+      await app.loadModule(
+        defineModule({
+          name: 'ctx',
+          version: '1.0.0',
+          middleware: [(_req: any, _res: any, next: any) => user.run('ann', next)],
+          routes: Object.keys(answers).map(name => ({
+            method: 'GET',
+            path: `/${name}`,
+            handler: answers[name],
+          })),
+        })
+      );
+      const ask = await listen();
+      for (const name of Object.keys(answers)) await ask(`/api/v1.0.0/ctx/${name}`);
+      for (let i = 0; i < 100 && seen.length < 3; i++) await pause();
+      expect(seen).toEqual(Object.keys(answers).map(name => [name, 'ann']));
+    });
+
+    // ... with what was stored last, however the route went on in between
+    it('is there in the response hook, as it was when the reply was given', async () => {
+      const [user, id] = [new AsyncLocalStorage<string>(), new AsyncLocalStorage<string>()];
+      const { app, listen } = await start();
+      const seen: any[] = [];
+      app.hooks.after('response', () => void seen.push([id.getStore(), user.getStore()]));
+      const waits = (_req: any, _res: any, next: any) => {
+        user.enterWith('ann');
+        setTimeout(next, 1);
+      };
+      app
+        .get('/x')
+        .before((_req: any, _res: any, next: any) => id.run('1', next), waits)
+        .handler(() => ({ ok: true }));
+      app
+        .get('/fails')
+        .before((_req: any, _res: any, next: any) => id.run('2', next), waits)
+        .handler(async () => {
+          await pause();
+          throw new Error('no');
+        });
+      app.setErrorHandler((_err: any, _req: any, res: any) => {
+        user.enterWith('the error handler');
+        res.status(400).json({ no: true });
+      });
+      const ask = await listen();
+      for (const path of ['/x', '/fails']) {
+        await ask(path);
+        for (let i = 0; i < 100 && seen.length === 0; i++) await pause();
+        const mine = path === '/x' ? ['1', 'ann'] : ['2', 'the error handler'];
+        expect({ path, seen: seen.splice(0) }).toEqual({ path, seen: [mine] });
+      }
+    });
+
+    // What was there before does not come back, and nothing else is lost
+    it('has what a middleware stores behind next(), in place of an earlier value', async () => {
+      const [user, id] = [new AsyncLocalStorage<string>(), new AsyncLocalStorage<string>()];
+      const { app, listen } = await start();
+      const first = (_req: any, _res: any, next: any) =>
+        user.run('nobody', () => {
+          id.enterWith('0');
+          next();
+        });
+      const later = (_req: any, _res: any, next: any) => {
+        id.run('1', next);
+        user.enterWith('ann');
+      };
+      const handler = () => ({ user: user.getStore(), id: id.getStore() });
+      app.use(first);
+      app.get('/route').before(later).handler(handler);
+      const middleware = [later];
+      const routes = [{ method: 'GET', path: '/x', handler }];
+      await app.loadModule(defineModule({ name: 'ctx', version: '1.0.0', middleware, routes }));
+      app.use('/all', later);
+      app.get('/all/x', handler);
+      const ask = await listen();
+      for (const path of ['/route', '/api/v1.0.0/ctx/x', '/all/x']) {
+        expect({ path, ...(await ask(path)) }).toEqual({ path, user: 'ann', id: '1' });
+      }
+    });
+
+    it('stops at a guard that says no, whatever was done to the request', async () => {
+      const user = new AsyncLocalStorage<string>();
+      const { app, listen } = await start();
+      app.use((_req: any, _res: any, next: any) => user.run('ann', next));
+      for (const lock of ['freeze', 'seal', 'preventExtensions']) {
+        app
+          .get(`/${lock}`)
+          .before(
+            (req: any, _res: any, next: any) => {
+              // (Node's own HTTP/1.1 server cannot serve a request like that)
+              if (!(req instanceof http.IncomingMessage)) Object[lock](req);
+              next();
+            },
+            (_req: any, _res: any, next: any) =>
+              user.run('bob', () => next(new Error('not an admin')))
+          )
+          .handler(() => ({ secret: 42 }));
+      }
+      app.setErrorHandler((err: any, _q: any, res: any) =>
+        res.status(403).json({ no: err.message })
+      );
+      const ask = await listen();
+      for (const lock of ['freeze', 'seal', 'preventExtensions']) {
+        expect(await ask(`/${lock}`)).toEqual({ no: 'not an admin' });
+      }
     });
 
     it('has its context under routing.strictMiddleware', async () => {
       const user = new AsyncLocalStorage<string>();
       const { app, listen } = await start({ routing: { strictMiddleware: true } });
       const handler = () => ({ user: user.getStore() ?? 'nobody' });
-      for (const [i, way] of Object.values(WAYS).entries()) {
+      for (const [i, [, way]] of Object.values(WAYS).entries()) {
         app.get(`/${i}`).before(way(user, 'ann')).handler(handler);
       }
       // A callback that calls next() later: the request's own context again
       app
         .get('/callback')
-        .before(WAYS['run(value, next)'](user, 'ann'), (_q: any, _r: any, next: any) => {
+        .before(WAYS['run(value, next)'][1](user, 'ann'), (_q: any, _r: any, next: any) => {
           setTimeout(() => user.run('somebody else', next), 1);
         })
         .handler(handler);
@@ -357,9 +737,7 @@ for (const [server, start] of Object.entries(SERVERS)) {
       const names = Object.keys(WAYS);
       const seen: Record<string, string> = {};
       for (const [i, name] of names.entries()) seen[name] = (await ask(`/${i}`)).user;
-      expect(seen).toEqual(
-        Object.fromEntries(names.map(n => [n, n === 'nothing' ? 'nobody' : 'ann']))
-      );
+      expect(seen).toEqual(Object.fromEntries(names.map(n => [n, WAYS[n][0] ? 'ann' : 'nobody'])));
       expect(await ask('/callback')).toEqual({ user: 'ann' });
     });
   });
@@ -373,8 +751,74 @@ it('a direct route has the context of its middleware', async () => {
     await pause();
     return { user: user.getStore() ?? 'nobody' };
   };
-  app.get('/x', handler, { middleware: [WAYS['run(value, next)'](user, 'ann')] });
+  app.get('/x', handler, { middleware: [WAYS['run(value, next)'][1](user, 'ann')] });
   const ask = await listen();
   expect(await ask('/x')).toEqual({ user: 'ann' });
   expect(await ask('/x/')).toEqual({ user: 'ann' });
+});
+
+it('a direct route that fails has what its handler stored', async () => {
+  const step = new AsyncLocalStorage<string>();
+  const { app, listen } = await SERVERS["Node's server"]();
+  const fails = () => {
+    step.enterWith('payment');
+    throw new Error('no');
+  };
+  const waits = async (_req: any, _res: any, next: any) => {
+    await pause();
+    next();
+  };
+  app.get('/x', fails, { middleware: [waits] });
+  app.setErrorHandler((_err: any, _req: any, res: any) =>
+    res.status(400).json({ at: step.getStore() ?? 'unknown' })
+  );
+  const ask = await listen();
+  expect(await ask('/x')).toEqual({ at: 'payment' });
+  expect(await ask('/x/')).toEqual({ at: 'payment' });
+});
+
+// (On the servers they run in the context the response is sent in)
+it.each([false, true])('hooks on a serverless runtime see it (docs: %s)', async docs => {
+  const user = new AsyncLocalStorage<string>();
+  const id = new AsyncLocalStorage<string>();
+  const { app, listen } = await SERVERS['AWS Lambda']();
+  // (What enableDocs() puts ahead of the router; it needs swagger-ui-dist.)
+  if (docs) app.documentation.getDocsMiddleware = () => async () => {};
+  const seen: any[] = [];
+  const look = (name: string) => () => void seen.push([name, id.getStore(), user.getStore()]);
+  app.use((_req: any, res: any, next: any) => {
+    res.on('finish', look('finish'));
+    next();
+  });
+  app.hooks.before('request', look('request'));
+  app.hooks.after('response', look('response'));
+  app.hooks.before('error', look('error'));
+  app.use((_req: any, _res: any, next: any) => id.run('1', next));
+  app.use((_req: any, _res: any, next: any) => {
+    user.enterWith('ann');
+    next();
+  });
+  app.use((req: any, _res: any, next: any) =>
+    next(req.path === '/no' ? new Error('no') : undefined)
+  );
+  const bob = (_req: any, _res: any, next: any) => {
+    user.enterWith('bob');
+    next();
+  };
+  app
+    .get('/x')
+    .before(bob)
+    .handler(() => ({ ok: true }));
+  const ask = await listen();
+  await ask('/x');
+  await ask('/no');
+  expect(seen).toEqual([
+    ['request', undefined, undefined],
+    ['response', '1', 'bob'],
+    ['finish', '1', 'bob'],
+    ['request', undefined, undefined],
+    ['error', '1', 'ann'],
+    ['response', '1', 'ann'],
+    ['finish', '1', 'ann'],
+  ]);
 });

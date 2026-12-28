@@ -3,6 +3,7 @@ import { MiddlewareInterface, HookContext } from '../../../../types/hooks.js';
 import { createFrameworkLogger } from '../../../logger/index.js';
 import { CORSCore, registerCORSHook, type CORSOptions } from './core.js';
 import { applyGlobalHelmet } from '../helmet/core.js';
+import { answered } from '../../../http/utils/answered.js';
 
 const logger = createFrameworkLogger('CorsMiddleware');
 
@@ -45,7 +46,7 @@ export const cors = (options: CORSOptions = {}): MiddlewareInterface => ({
 
       // Answered by a hook that ran before this one: there is nothing left to
       // add, and a response that has been sent takes no more headers
-      if (response.headersSent) return;
+      if (answered(response)) return;
 
       // Apply CORS headers to all requests (now async to support origin functions)
       const isAllowed = await corsCore.applyCORS(response, request);

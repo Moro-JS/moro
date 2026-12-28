@@ -1,6 +1,7 @@
 // Cache Core - Reusable caching logic
 import { createFrameworkLogger } from '../../../logger/index.js';
 import { HttpRequest, HttpResponse } from '../../../../types/http.js';
+import { answered, ours } from '../../../http/utils/answered.js';
 
 const logger = createFrameworkLogger('CacheCore');
 
@@ -227,8 +228,8 @@ export class CacheCore {
    * Returns true if cache hit (response sent), false if cache miss (continue)
    */
   async tryGet(req: HttpRequest, res: HttpResponse, config: CacheConfig): Promise<boolean> {
-    // Don't attempt caching if headers already sent
-    if (res.headersSent) {
+    // Don't attempt caching if it is answered already
+    if (answered(res)) {
       return true; // Return true to stop execution
     }
 
@@ -255,7 +256,7 @@ export class CacheCore {
     res.setHeader('X-Cache', 'MISS');
 
     const originalJson = res.json.bind(res);
-    res.json = (data: any) => {
+    res.json = ours((data: any) => {
       const status = res.statusCode || 200;
       if (isStorableStatus(status)) {
         this.set(cacheKey, data, (config.ttl ?? this.defaultTtl) as number, status);
@@ -266,7 +267,7 @@ export class CacheCore {
       }
 
       return originalJson(data);
-    };
+    });
 
     return false; // Cache miss, continue
   }

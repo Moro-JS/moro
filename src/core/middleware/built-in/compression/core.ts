@@ -7,6 +7,7 @@
 // negotiation, and the compressible-type allowlist behave identically here and
 // in the per-server fallback paths.
 import { HttpRequest, HttpResponse } from '../../../../types/http.js';
+import { ours } from '../../../http/utils/answered.js';
 import {
   compressBuffer,
   compressBufferSync,
@@ -155,14 +156,23 @@ export class CompressionCore {
         (res as any).writeHead((res as any).statusCode || 200);
       }
 
+      // An end() that comes meanwhile would send that head with an empty body: it is
+      // this body that ends the response.
+      const { end } = res;
+      (res as any).end = (...args: unknown[]) => {
+        const callback = args.find(arg => typeof arg === 'function');
+        if (callback !== undefined) (res as any).once?.('finish', callback);
+        return res;
+      };
       compressBuffer(buffer, encoding, level, encoders)
+        .finally(() => (res.end = end))
         .then(compressed => res.end(compressed))
         .catch(() => res.end()); // headers already committed - can't fall back to raw
 
       return res;
     };
 
-    res.json = function (data: any) {
+    res.json = ours(function (this: any, data: any) {
       // The same type res.json sends without the middleware: JSON is UTF-8 by
       // definition (RFC 8259 §8.1), so a charset parameter only adds bytes to
       // every reply.
@@ -171,12 +181,12 @@ export class CompressionCore {
       }
       compressResponse(data, true, 'application/json');
       return this;
-    };
+    });
 
-    res.send = function (data: any) {
+    res.send = ours(function (this: any, data: any) {
       compressResponse(data, false);
       return this;
-    };
+    });
   }
 
   getThreshold(): number {

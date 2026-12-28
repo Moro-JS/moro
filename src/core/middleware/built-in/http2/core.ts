@@ -1,5 +1,6 @@
 // HTTP/2 Server Push Core Logic
 import { HttpRequest, HttpResponse } from '../../../../types/http.js';
+import { ours } from '../../../http/utils/answered.js';
 
 export interface Http2PushOptions {
   resources?: Array<{
@@ -76,7 +77,7 @@ export class Http2PushCore {
 
     // Will push resources after HTML is rendered
     const originalSend = res.send;
-    res.send = function (data: any) {
+    res.send = ours(function (this: any, data: any) {
       if (typeof data === 'string' && req.httpVersion === '2.0') {
         // Extract CSS and JS from HTML
         const cssMatches = data.match(/<link[^>]+href=["']([^"']+\.css)["']/g) || [];
@@ -105,7 +106,7 @@ export class Http2PushCore {
         }
       }
       return originalSend.call(res, data);
-    };
+    });
   }
 
   /**

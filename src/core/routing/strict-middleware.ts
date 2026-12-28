@@ -15,7 +15,7 @@
 import { createFrameworkLogger } from '../logger/index.js';
 import type { HttpRequest, HttpResponse } from '../../types/http.js';
 import { clearRepresentationHeaders } from '../http/utils/response-headers.js';
-import { currentAsyncContext } from '../http/utils/async-context.js';
+import { answered } from '../http/utils/answered.js';
 
 const logger = createFrameworkLogger('Middleware');
 
@@ -55,7 +55,7 @@ function refuse(
     `next() and without sending a response. With routing.strictMiddleware the request is not ` +
     `passed on: it was answered with 500. Call next() to continue, or answer the request.`;
   logger.error(message, 'StrictMiddleware');
-  if (!res.headersSent) {
+  if (!answered(res)) {
     clearRepresentationHeaders(res);
     res.status(500).json({
       success: false,
@@ -63,7 +63,7 @@ function refuse(
       requestId: req.requestId,
     });
   }
-  if (!res.headersSent) throw new Error(message);
+  if (!answered(res)) throw new Error(message);
 }
 
 // How long a middleware that returned without next() and without a response
@@ -118,7 +118,7 @@ function waitForNext(
     // the chain; a connection that went away with nothing sent leaves it
     // where it is: nothing more runs for that request.
     onOver();
-    if (res.headersSent) finish();
+    if (answered(res)) finish();
   };
   if (typeof events.once === 'function') {
     events.once('finish', over);
@@ -170,13 +170,11 @@ export function strictMiddleware<T>(middleware: T, position: number, route?: str
     // response was sent, or the connection went away, while it was waited for
     let state = 0;
     let release: (() => void) | undefined;
-    let context: ReturnType<typeof currentAsyncContext> | undefined = undefined;
     const advance: NextFunction = err => {
       // Once the request was refused or answered, a next() has nothing to do
       if (state !== 0) return;
       state = 1;
-      if (context === undefined) next(err);
-      else context.runInAsyncScope(next, undefined, err);
+      next(err);
       if (release !== undefined) release();
     };
 
@@ -185,17 +183,13 @@ export function strictMiddleware<T>(middleware: T, position: number, route?: str
 
     if (result && typeof result.then === 'function') {
       return (result as Promise<unknown>).then(() => {
-        if (state !== 0 || res.headersSent) return;
+        if (state !== 0 || answered(res)) return;
         state = 2;
         refuse(req, res, name, route);
       });
     }
 
-    if (res.headersSent) return undefined;
-    // From here on next() is called by a plain callback, in whatever async
-    // context that runs: the request keeps the one the middleware left it in
-    // (http/utils/async-context)
-    context = currentAsyncContext();
+    if (answered(res)) return undefined;
     return waitForNext(
       req,
       res,

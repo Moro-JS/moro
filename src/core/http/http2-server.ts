@@ -39,7 +39,20 @@ import { clientAddress, type ProxyTrust } from './utils/trust-proxy.js';
 import { negotiateEncoding, type Encoding } from './utils/compression.js';
 import { parseBufferedBody, payloadTooLarge, type BodyParseLimits } from './utils/body-parser.js';
 import { dispatchMiddleware, WAIT_UNLESS_ANSWERED } from './utils/middleware-dispatch.js';
-import { inAsyncContext, inOwnAsyncContext } from './utils/async-context.js';
+import {
+  AsyncContext,
+  behindReply,
+  contextAfterWaiting,
+  goOn,
+  heldAtReply,
+  inContext,
+  inOwnAsyncContext,
+  keptContext,
+  markContext,
+  takeHeld,
+  trackContextsAtFirst,
+  type Held,
+} from './utils/async-context.js';
 import {
   clearCookieOptions,
   serializeCookie,
@@ -51,6 +64,8 @@ import {
   locationHeaderValue,
 } from './utils/response-headers.js';
 import { MoroHttpServer, MoroIncomingMessage, MoroServerResponse } from './http-server.js';
+import { answered, answeredForError, ours } from './utils/answered.js';
+import { hasRequestHooks, hasResponseHooks } from '../utilities/hooks.js';
 
 const NOT_IMPLEMENTED_BUFFER = Buffer.from(NOT_IMPLEMENTED_BODY);
 
@@ -250,6 +265,11 @@ class Http2Response {
   declare _finishListeners: Array<(...args: any[]) => void> | undefined;
   /** True once 'finish' has been emitted */
   declare _finished: boolean;
+  /** A reply has been given that has yet to go out (utils/answered) */
+  declare _answering: boolean | object;
+  /** What was held as the reply was given (heldAtReply()); null until then, when
+   *  somebody wants to know (the response hooks) */
+  declare _replied: Held | null;
   // Assigned per request in createResponseFromStream
   declare writeHead: (status: number, headers?: OutgoingHttpHeaders) => this;
 
@@ -274,6 +294,23 @@ class Http2Response {
     this._compressionMaxInlineBytes = compressionMaxInlineBytes;
     this._finishListeners = undefined;
     this._finished = false;
+    this._answering = false;
+    this._replied = undefined;
+  }
+
+  /**
+   * @internal Whether it is too late for a reply: one has been given, or the
+   * client has gone. What is given then goes nowhere, but it counts as given: a
+   * guard that refuses such a request has refused it (utils/answered).
+   */
+  _tooLate(): boolean {
+    if (this._stream.destroyed) this.headersSent = true;
+    return this.headersSent;
+  }
+
+  /** @internal The reply is given now. */
+  _noteReply(): void {
+    if (this._replied === null) this._replied = heldAtReply(this);
   }
 
   /**
@@ -295,7 +332,8 @@ class Http2Response {
       listeners = this._finishListeners = [];
       if (!this._finished) {
         const stream = this._stream;
-        const finished = () => this._emitFinish();
+        // (The stream of a client that has gone ends as well, with no reply)
+        const finished = () => void (this.headersSent && this._emitFinish());
         stream.once('finish', finished);
         stream.prependOnceListener('close', () => {
           // rstCode 0 is NO_ERROR: the stream ended, it was not reset
@@ -342,6 +380,9 @@ class Http2Response {
   get writableEnded(): boolean {
     return this.headersSent && (!this._headWritten || this._stream.writableEnded);
   }
+  get writableFinished(): boolean {
+    return this._finished;
+  }
   set writableEnded(value: boolean) {
     shadow(this, 'writableEnded', value);
   }
@@ -356,7 +397,7 @@ class Http2Response {
     const stream = this._stream;
     if (!this._headWritten) {
       // Already answered in one piece, or the stream is gone
-      if (this.headersSent || stream.destroyed || stream.closed) return false;
+      if (this._tooLate() || stream.closed) return false;
       this.writeHead(this.statusCode);
       if (!this._headWritten) return true;
     }
@@ -373,6 +414,7 @@ class Http2Response {
    * whole response.
    */
   destroy(error?: Error): this {
+    this._noteReply();
     this.headersSent = true;
     this._headWritten = false;
     const stream = this._stream;
@@ -385,6 +427,7 @@ class Http2Response {
   /** @internal Where sendFile() streams a file body: the head, then the stream. */
   _bodyStream(): NodeJS.WritableStream {
     if (!this._headWritten && !this.headersSent) this.writeHead(this.statusCode);
+    this._noteReply(); // (the end of it goes to the stream directly)
     return this._stream;
   }
 
@@ -392,6 +435,12 @@ class Http2Response {
   // complete the set a readable needs to pipe() into the response.
   emit(event: string, ...args: any[]): boolean {
     if (event === 'finish') return this._emitFinish();
+    // A stream piped into the response is its reply
+    if (event === 'pipe' && this._answering !== true) this._answering = args[0] ?? true;
+    // (That comes as well when the client has gone: what was given stays given.)
+    else if (event === 'unpipe' && this._answering === args[0]) {
+      this._answering = this._stream.destroyed || this._stream.closed;
+    }
     return this._stream.emit(event, ...args);
   }
 
@@ -760,7 +809,10 @@ export class MoroHttp2Server {
         });
       });
     };
-    this.server.on('stream', inOwnAsyncContext(onStream));
+    this.server.on(
+      'stream',
+      inOwnAsyncContext(onStream, stream => stream.session)
+    );
 
     // With allowHTTP1 (the default) Node accepts a TLS client that negotiated
     // http/1.1 and parses its request, but this server only handles streams:
@@ -981,6 +1033,9 @@ export class MoroHttp2Server {
 
     const httpReq = this.createRequestFromStream(stream, headers);
     const httpRes = this.createResponseFromStream(stream, httpReq);
+    if (this.hookManager && this.hasResponseHooks()) markContext(httpRes);
+    // The async context to go on in behind the waits (utils/async-context)
+    let own: AsyncContext | undefined;
 
     try {
       // Parse URL and query
@@ -1002,48 +1057,37 @@ export class MoroHttp2Server {
         method === MoroHttp2Server.METHOD_PUT ||
         method === MoroHttp2Server.METHOD_PATCH
       ) {
-        httpReq.body = await this.parseBody(stream, headers);
+        const body = this.parseBody(stream, headers);
+        own = contextAfterWaiting();
+        httpReq.body = await body;
       }
 
       // Execute hooks
-      if (this.hookManager) {
-        await this.hookManager.execute('request', {
-          request: httpReq,
-          response: httpRes,
-        });
-
-        // Post-response hooks. The HTTP/2 response object is a plain object
-        // (no event emitter), so listen on the underlying stream instead.
-        if (this.hookManager.hasHooks === undefined || this.hookManager.hasHooks('response')) {
-          stream.once('close', () => {
-            void Promise.resolve(
-              this.hookManager.execute('response', { request: httpReq, response: httpRes })
-            ).catch((error: any) =>
-              this.logger?.error?.(`Response hook error: ${error?.message || error}`, 'Hooks')
-            );
+      const response = httpRes as any as Http2Response;
+      if (this.hasResponseHooks()) response._replied = null;
+      if (hasRequestHooks(this.hookManager)) {
+        try {
+          const hooked = inContext(own, this.hookManager.execute, this.hookManager, 'request', {
+            request: httpReq,
+            response: httpRes,
           });
+          own ??= contextAfterWaiting();
+          await hooked;
+        } finally {
+          inContext(own, this.runResponseHooks, this, stream, httpReq, response);
         }
-      }
+      } else inContext(own, this.runResponseHooks, this, stream, httpReq, response);
 
-      // A request hook may answer the request itself (rate limiting, auth
-      // rejection). Registration of the response hooks above still stands.
-      if (httpRes.headersSent) return;
+      // A request hook may have answered the request itself (rate limiting, auth
+      // rejection)
+      if (answered(httpRes)) return;
 
-      // Execute global middleware
-      if (this.globalMiddleware.length > 0) {
-        await this.executeMiddleware(this.globalMiddleware, httpReq, httpRes);
-      }
-
-      // If middleware handled the request, don't continue
-      if (httpRes.headersSent) {
-        return;
-      }
-
-      // What comes after the middleware runs in the async context the last of
-      // them called next() in (utils/async-context), the error path included.
-      await inAsyncContext(httpReq, this.routeStream, this, httpReq, httpRes);
+      await inContext(own, this.handleHooked, this, httpReq, httpRes, method);
     } catch (error) {
-      await inAsyncContext(httpReq, this.onStreamError, this, error, httpReq, httpRes);
+      const fail = () => this.onStreamError(error, httpReq, httpRes);
+      await (keptContext(httpRes) === undefined
+        ? inContext(own, fail, undefined)
+        : goOn(httpRes, undefined, fail, undefined));
     } finally {
       // Release pooled objects
       if (httpReq.params && Object.keys(httpReq.params).length === 0) {
@@ -1055,12 +1099,60 @@ export class MoroHttp2Server {
     }
   }
 
+  private hasResponseHooks(): boolean {
+    return hasResponseHooks(this.hookManager);
+  }
+
+  // Behind the request hooks, whatever they did: the response hooks run once the
+  // reply is out, in the async context it was given in. The HTTP/2 response
+  // object is a plain object (no event emitter), so that is when the underlying
+  // stream closes.
+  private runResponseHooks(
+    stream: ServerHttp2Stream,
+    httpReq: HttpRequest,
+    httpRes: Http2Response
+  ): void {
+    if (!this.hasResponseHooks()) return;
+    const first = takeHeld();
+    const hooks = () =>
+      void Promise.resolve(
+        this.hookManager.execute('response', { request: httpReq, response: httpRes })
+      ).catch((error: any) =>
+        this.logger?.error?.(`Response hook error: ${error?.message || error}`, 'Hooks')
+      );
+    const run = () => behindReply(httpRes, httpRes._replied ?? undefined, first, hooks);
+    if (!stream.closed && !stream.destroyed) stream.once('close', run);
+    // It was closed while they were running: one of them has given the reply. (Or the
+    // client has gone, and there is none.)
+    else if (answered(httpRes)) run();
+  }
+
+  // A request whose body is there and whose hooks have seen it: the global
+  // middleware chain, then the routing, in the async context a middleware called
+  // next() in, if that was one of its own (utils/async-context).
+  private async handleHooked(
+    httpReq: HttpRequest,
+    httpRes: HttpResponse,
+    method: string | undefined
+  ): Promise<void> {
+    if (this.globalMiddleware.length > 0) {
+      const chain = this.executeMiddleware(this.globalMiddleware, httpReq, httpRes);
+      if (chain) await chain;
+    }
+
+    // If middleware handled the request, don't continue
+    if (answered(httpRes)) return;
+    await goOn(httpRes, undefined, this.routeStream, this, httpReq, httpRes, method);
+  }
+
   // The routing of a request, once the global middleware has let it through:
   // the unified router directly, then the direct route table and the 404
   // behind it.
-  private async routeStream(httpReq: HttpRequest, httpRes: HttpResponse): Promise<void> {
-    const method = httpReq.method;
-
+  private async routeStream(
+    httpReq: HttpRequest,
+    httpRes: HttpResponse,
+    method: string | undefined
+  ): Promise<void> {
     // Unified router direct dispatch
     const routerHandler = this.routerHandler;
     if (routerHandler) {
@@ -1072,7 +1164,7 @@ export class MoroHttp2Server {
           return;
         }
       }
-      if (httpRes.headersSent) return;
+      if (answered(httpRes)) return;
     }
 
     // Find matching route (path is always set after URL parsing)
@@ -1112,12 +1204,13 @@ export class MoroHttp2Server {
     }
 
     // Execute route middleware
+    const entered = keptContext(httpRes);
     if (route.middleware.length > 0) {
       await this.executeMiddleware(route.middleware, httpReq, httpRes);
     }
 
     // Execute handler
-    const handlerResult = inAsyncContext(httpReq, route.handler, route, httpReq, httpRes);
+    const handlerResult = goOn(httpRes, entered, route.handler, route, httpReq, httpRes);
     if (handlerResult && typeof (handlerResult as any).then === 'function') {
       await handlerResult;
     }
@@ -1145,6 +1238,7 @@ export class MoroHttp2Server {
       );
     }
 
+    answeredForError(httpRes); // (lets go of a stream that has brought nothing)
     try {
       if ((error as any)?.statusCode === 413 && !httpRes.headersSent) {
         httpRes.statusCode = 413;
@@ -1164,7 +1258,7 @@ export class MoroHttp2Server {
           if (handlerResult && typeof (handlerResult as any).then === 'function') {
             await handlerResult;
           }
-          if (httpRes.headersSent) return;
+          if (answered(httpRes)) return;
         } catch (handlerErr) {
           this.logger.error('Error handler itself threw', 'StreamError', {
             error: handlerErr instanceof Error ? handlerErr.message : String(handlerErr),
@@ -1371,6 +1465,7 @@ export class MoroHttp2Server {
     // A head respond() refuses is dealt with in recoverRespond.
     const commit = (body?: Buffer | string) => {
       httpRes.headersSent = true;
+      httpRes._noteReply();
       if (stream.destroyed || stream.closed) return;
 
       const status = httpRes.statusCode;
@@ -1395,8 +1490,8 @@ export class MoroHttp2Server {
 
     // JSON response. Synchronous unless the body is large enough to be
     // compressed off-thread; a serialisation error throws to the caller.
-    httpRes.json = (data: any): void | Promise<void> => {
-      if (httpRes.headersSent || stream.destroyed) return;
+    httpRes.json = ours((data: any): void | Promise<void> => {
+      if (httpRes._tooLate()) return;
 
       const jsonString = JSON.stringify(data);
       // Nothing to serialise (undefined, a function): an empty body with the
@@ -1451,11 +1546,11 @@ export class MoroHttp2Server {
 
       httpRes._headers['content-length'] = finalBuffer.length;
       commit(finalBuffer);
-    };
+    });
 
     // Send response
-    httpRes.send = (data: string | Buffer) => {
-      if (httpRes.headersSent || stream.destroyed) return;
+    httpRes.send = ours((data: string | Buffer) => {
+      if (httpRes._tooLate()) return;
 
       if (!httpRes._headers['content-type']) {
         // The same sniff the engine and Node servers use: a body that starts
@@ -1475,14 +1570,14 @@ export class MoroHttp2Server {
       httpRes._headers['content-length'] = buffer.length;
 
       commit(buffer);
-    };
+    });
 
     // writeHead: commit status and headers now, body to follow through end().
     // Middleware written against Node's ServerResponse relies on it - the
     // built-in compression middleware commits the head before compressing
     // off-thread, and without this method every such response was a 500.
     httpRes.writeHead = (status: number, headers?: OutgoingHttpHeaders) => {
-      if (httpRes.headersSent || stream.destroyed) return httpRes;
+      if (httpRes._tooLate()) return httpRes;
 
       httpRes.statusCode = status;
       if (headers) {
@@ -1509,10 +1604,11 @@ export class MoroHttp2Server {
     };
 
     // End response
-    httpRes.end = (data?: any) => {
+    httpRes.end = ours((data?: any) => {
       // Head already committed by writeHead(): this call carries the body.
       if (httpRes._headWritten) {
         httpRes._headWritten = false;
+        httpRes._noteReply();
         if (!stream.destroyed && !stream.closed) {
           try {
             // No empty chunk: an empty final write queued behind data that
@@ -1530,11 +1626,11 @@ export class MoroHttp2Server {
         return httpRes;
       }
 
-      if (httpRes.headersSent || stream.destroyed) return httpRes;
+      if (httpRes._tooLate()) return httpRes;
 
       commit(data || '');
       return httpRes;
-    };
+    });
 
     // Standardized response helpers
     httpRes.success = <T = any>(data: T, message?: string) => {
@@ -1725,7 +1821,7 @@ export class MoroHttp2Server {
 
     // Redirect
     httpRes.redirect = (url: string, status: number = 302) => {
-      if (httpRes.headersSent || stream.destroyed) return;
+      if (httpRes._tooLate()) return;
 
       httpRes.statusCode = status;
       // CR/LF stripped and non-ASCII percent-encoded, as the Node server does:
@@ -2012,6 +2108,7 @@ export class MoroHttp2Server {
       callback = host;
       host = undefined;
     }
+    this.server.once('close', trackContextsAtFirst());
 
     if (host) {
       this.server.listen(port, host, callback);

@@ -285,6 +285,13 @@ app.use(
   no session, no cache lookup, and a GraphQL operation in it is not executed. The rate limiter is
   the exception in one respect: it still counts a request that a hook registered ahead of it has
   answered (an auth hook's 401, the CORS 403), so those remain limited.
+- `response` hooks (`app.hooks.after('response', ...)`) run once for every reply to a request that the
+  request hooks have seen, behind all of these: also when one of them has answered the request, and
+  when one has failed. A request whose body is refused (400 for JSON that is none, 413) is answered
+  ahead of the hooks, and none of them sees it.
+- On the native engine a request is gone once it is answered. Whatever a `response` hook is to find
+  of it (`headers`, `ip`, `query`, `url`) has to be read before, in a request hook or a middleware
+  (`void request.ip;` will do): from then on the request object keeps it.
 
 ### CSRF Protection
 
@@ -1814,6 +1821,12 @@ listed on a module or a module route:
 `next(err)`, a throw and a rejected promise stop the request under both, and
 a middleware that answers the request ends it there.
 
+A reply counts from the moment it is given, also if it takes a while to go out:
+a file (`res.sendFile()`), a page that is being rendered, a large body that is
+being compressed, a stream that is piped into the response. A middleware that
+pipes in a stream for the handler to write to, to compress or change what is
+sent, has to call `next()`.
+
 The default lets a guard that returns early without answering pass the
 request through, and runs the handler before a callback has finished:
 
@@ -1877,44 +1890,59 @@ more with it.
 ### Data for One Request with `AsyncLocalStorage`
 
 Node's `AsyncLocalStorage` gives everything a request calls access to a value,
-without passing `req` along:
+without passing `req` along. Give each request an object of its own at the
+start, and put in what you find out later:
 
 ```typescript
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-export const currentUser = new AsyncLocalStorage();
+export const requestContext = new AsyncLocalStorage();
+
+app.use((req, res, next) => requestContext.run({}, next));
 
 app.use(async (req, res, next) => {
-  const user = await getUserFromToken(req.headers.authorization);
-  currentUser.run(user, next);
+  requestContext.getStore().user = await getUserFromToken(req.headers.authorization);
+  next();
 });
 
 // In a handler, or in anything it calls:
-currentUser.getStore();
+requestContext.getStore().user;
 ```
 
-What comes after a middleware runs in the context its `next()` was called in:
-the next middleware, the handler and the error handler. That is so for
-`app.use()`, routers, routes and modules, on every server, and for
-`enterWith(value)` followed by `next()` as well. Every request has a context of
-its own.
+A middleware that calls `next()` before it returns says in which context the
+rest of the request runs: the next middleware, the handler and the error
+handler. So `run(value, next)` is there for them, and so is a value given to
+`enterWith()` before `next()` or, on Node.js, after it. That is so for
+`app.use()`, routers, routes and modules, on every server. Every request has a
+context of its own.
 
-There is one exception. When a plain callback calls `next()` after the
-middleware has returned, the rest of the request keeps the context the
-middleware left, because a database driver may run its callbacks in the context
-of another request. To pass on a value from a callback, await it first:
+A `next()` that comes later, behind an `await` or from a callback, has no say:
+the request goes on in the context the middleware left. The callbacks of some
+database drivers run in the context of whichever request opened the connection,
+and the rest of this one would then see that request's user. This is why the
+second middleware above fills the object instead of calling `run()` itself:
 
 ```typescript
+// Does not reach the handler: next() is called behind the await
 app.use(async (req, res, next) => {
-  const session = await new Promise((resolve, reject) => {
-    store.get(req.cookies.sid, (err, found) => (err ? reject(err) : resolve(found)));
-  });
-  currentSession.run(session, next);
+  const user = await getUserFromToken(req.headers.authorization);
+  requestContext.run({ user }, next);
 });
 ```
 
-`run(value, next)` in a middleware needs MoroJS 1.9.9 or later. Up to 1.9.8 the
-value was gone once the middleware had returned.
+Node.js 20 and 22 keep the contexts of waiting requests apart only once some
+storage has been used. MoroJS sees to it for the first ten minutes after the app
+listens, or its first 100,000 requests. If yours may use its storage for the
+first time later than that (only for administrators, say, who rarely log in), use
+it once before the app listens:
+
+```typescript
+requestContext.run({}, () => {});
+```
+
+`run(value, next)` needs MoroJS 1.9.10 or later. 1.9.9 had it too, also behind an
+`await`, and its guide showed it that way. If you have written yours after that
+example, change it to the one at the top of this section.
 
 ### Middleware Execution Order
 

@@ -3,6 +3,7 @@ import { MiddlewareInterface, HookContext } from '../../../../types/hooks.js';
 import { createFrameworkLogger } from '../../../logger/index.js';
 import { CDNCore } from './core.js';
 import { CDNOptions } from '../../../../types/cdn.js';
+import { answered } from '../../../http/utils/answered.js';
 
 const logger = createFrameworkLogger('CDNMiddleware');
 
@@ -50,7 +51,7 @@ export const cdn = (options: CDNOptions = {}): MiddlewareInterface => ({
       const req = context.request as any;
       const res = context.response as any;
       // Answered by a hook that ran before this one: nothing left to do
-      if (res.headersSent) return;
+      if (answered(res)) return;
 
       // Set CDN headers. The shared-cache Cache-Control only stays on
       // responses a CDN may keep for everyone (see CDNCore.applyHeaders).

@@ -4,6 +4,7 @@ import { GraphQLCore } from '../../../graphql/core.js';
 import type { MiddlewareInterface } from '../../index.js';
 import type { HookContext } from '../../../../types/hooks.js';
 import type { GraphQLOptions } from '../../../graphql/types.js';
+import { answered } from '../../../http/utils/answered.js';
 
 const logger = createFrameworkLogger('GraphQLHook');
 
@@ -49,7 +50,7 @@ export const graphql = (options: GraphQLOptions): MiddlewareInterface => ({
       const req = context.request as any;
       const res = context.response as any;
       // Answered by a hook that ran before this one: nothing left to do
-      if (res.headersSent) return;
+      if (answered(res)) return;
 
       // Handle GraphQL Playground
       if (enablePlayground && req.path === playgroundPath && req.method === 'GET') {

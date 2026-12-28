@@ -249,6 +249,23 @@ describe('Module Routes - Headers Access', () => {
       }
     });
 
+    // (what a validation returns takes the place of the headers)
+    it('echoes it for a route that validates its headers to something else', async () => {
+      const handler = async () => {
+        throw new Error('boom');
+      };
+      const validation = { headers: { parse: () => ({ 'x-tenant': 'a' }) } };
+      const routes = [{ method: 'GET', path: '/boom', validation, handler }];
+      await app.loadModule(defineModule({ name: 'validating', version: '1.0.0', routes } as any));
+      const response = await fetch(`http://localhost:${port}/api/v1.0.0/validating/boom`, {
+        headers: { 'x-request-id': 'edge-1' },
+      });
+      expect([response.status, ((await response.json()) as any).requestId]).toEqual([
+        500,
+        'edge-1',
+      ]);
+    });
+
     it('generates the id when the client x-request-id is not a plausible id', async () => {
       for (const id of [
         '<img src=x onerror=alert(1)>',

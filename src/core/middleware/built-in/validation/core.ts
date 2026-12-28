@@ -8,6 +8,7 @@ import {
 import { handleValidationError, normalizeErrors } from '../../../validation/error-handler.js';
 import { configForRequest } from '../../../config/config-manager.js';
 import type { ValidationErrorHandler } from '../../../../types/config.js';
+import { answered } from '../../../http/utils/answered.js';
 
 const logger = createFrameworkLogger('ValidationCore');
 
@@ -68,8 +69,8 @@ function runSchema(
  */
 export class ValidationCore {
   async validate(req: HttpRequest, res: HttpResponse, config: ValidationConfig): Promise<boolean> {
-    // Don't validate if headers already sent
-    if (res.headersSent) {
+    // Don't validate a request that is answered already
+    if (answered(res)) {
       return false;
     }
 

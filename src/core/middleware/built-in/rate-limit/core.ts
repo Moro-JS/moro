@@ -1,6 +1,7 @@
 // Rate Limit Core - Reusable rate limiting logic
 import { createFrameworkLogger } from '../../../logger/index.js';
 import { HttpRequest, HttpResponse } from '../../../../types/http.js';
+import { answered } from '../../../http/utils/answered.js';
 
 const logger = createFrameworkLogger('RateLimitCore');
 
@@ -190,8 +191,8 @@ export class RateLimitCore {
     // looked up from the router otherwise.
     routePattern?: string
   ): Promise<void> {
-    // Don't send response if headers already sent
-    if (res.headersSent) {
+    // Nothing to do for a request that is answered already
+    if (answered(res)) {
       return;
     }
 

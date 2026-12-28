@@ -16,6 +16,17 @@ export const HOOK_EVENTS = {
   ERROR: 'error',
 } as const;
 
+/** Whether anything is to run ahead of a request (a manager may be somebody else's). */
+export function hasRequestHooks(manager: any): boolean {
+  if (!manager) return false;
+  return manager.aheadOfRequests ?? (manager.hasHooks === undefined || manager.hasHooks('request'));
+}
+/** ... and behind its reply */
+export function hasResponseHooks(manager: any): boolean {
+  if (!manager) return false;
+  return manager.behindReplies ?? (manager.hasHooks === undefined || manager.hasHooks('response'));
+}
+
 export class HookManager extends EventEmitter {
   private hooks = new Map<string, HookFunction[]>();
   private beforeHooks = new Map<string, HookFunction[]>();
@@ -37,6 +48,13 @@ export class HookManager extends EventEmitter {
   // maintained on every registration change so the per-request hasHooks()
   // check is a single Set probe instead of Set + listenerCount lookups
   private hotEvents = new Set<string>();
+
+  /**
+   * Whether anything is registered for 'request', and for 'response'. The servers ask
+   * for every request (hasRequestHooks), and a Set takes ten times as long.
+   */
+  aheadOfRequests = false;
+  behindReplies = false;
 
   // Told whenever a hook or a raw listener is added or removed, so a decision
   // taken from hasHooks() outside the request path (which routes the native
@@ -86,6 +104,8 @@ export class HookManager extends EventEmitter {
   }
 
   private notifyRegistrationChange(): void {
+    this.aheadOfRequests = this.hasHooks('request');
+    this.behindReplies = this.hasHooks('response');
     const listeners = this.registrationListeners;
     for (let i = 0; i < listeners.length; i++) (listeners[i] as () => void)();
   }
