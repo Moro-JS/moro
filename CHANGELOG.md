@@ -1,3 +1,47 @@
+## [1.9.10] - 2026-12-28
+
+### Changed
+
+- **Faster than 1.9.9 on the native engine.** With Node.js 24, a small request takes about 9% fewer CPU instructions, one that passes five middlewares 17% fewer, and one to a route of a module over 40% fewer, which is about a third less CPU time.
+- **`AsyncLocalStorage.run(value, next)` needs a `next()` that is called before the middleware returns.** 1.9.9 also took the context of a `next()` behind an `await` or in a callback, which is what made the second problem above possible.
+- **The first reply counts.** If a handler starts `res.sendFile()` or pipes a stream into the response without waiting for it, and then returns a value, the file or the stream is sent. Until now it was the value.
+- **On Node.js 20 and 22, requests take somewhat more CPU right after the start** (3 to 15% in our tests), for ten minutes or 100,000 requests at most. During that time MoroJS has Node.js keep waiting requests apart, which Node.js 24 and later always do.
+- **`@morojs/engine` is required at 1.4.4 or a later 1.4.x** (it was 1.4.3). See its [release notes](https://github.com/Moro-JS/engine/releases/tag/v1.4.4).
+
+### Fixed
+
+- **Response hooks also run when a request hook has answered or failed.** `app.hooks.after('response', ...)` was skipped then, after a `401` or a `429` for example. This was so on the native engine, and often on Node's own servers. Whatever such a hook records or cleans up was missing for these requests.
+- **Values stored in an `AsyncLocalStorage` got lost in some places with 1.9.9**: what a middleware gave to `enterWith()` after calling `next()`, what a route's `auth.validator` stored, what hooks read on AWS Lambda, Vercel Edge and Cloudflare Workers, and what a query saw that a middleware returned without awaiting it.
+- **The error handler and the response hooks see what a request has stored, everywhere.** Until now that was missing for some modules, and on Node's HTTP/2 server it depended on timing.
+- **A guard's `next(err)` is respected again when an app has frozen or sealed the request object.** 1.9.9 passed such a request on to the handler.
+- **On AWS Lambda, a module's guard that answered from a callback left the invocation without an end**, until the platform stopped it.
+- **On Node's own server, the process ended with "write after end"** when a stream was piped into the response, the handler or a middleware then failed, and the stream brought its data after the error had been answered.
+- **A handler can return what `stream.pipe(res)` gives**, as in `app.get('/log', (req, res) => stream.pipe(res))`. That was answered with a 500.
+- **`res.json()` followed by `res.end()` sent an empty reply** when the body was large enough to be compressed in the background.
+- fix: improve AsyncLocalStorage handling in middleware for better request context management
+
+### Security
+
+- **A request that a guard had refused could still reach its handler.** We found this in every version we tested, from 1.5.17 to 1.9.9, on the native engine and on Node's own servers, in these cases:
+  - An `async` guard refused with a reply that takes a moment to go out: `res.sendFile()`, `res.download()`, a stream piped into the response, or a large body that is compressed. The client then got the handler's data.
+  - The client had closed the connection before an `async` guard refused. The handler ran for nobody, but whatever it changes was changed. On Node's own server, the same happened when the guard itself cut the connection with `res.destroy()`.
+  - A guard given to `app.use()` failed without an error, as in `return Promise.reject()`.
+- **With 1.9.9, a request could get another person's login in one rare case**: in apps that keep the user in an `AsyncLocalStorage` and have a middleware that returns a promise around a callback, where that callback calls `next()` itself. The rest of the request then ran in the context of whichever request had opened the database connection. 1.9.8 and earlier did not do this. The leak that 1.9.9 fixed stays fixed.
+- **On AWS Lambda with Node.js 20 and 22, the first login of a process stayed for every later request without one**, in apps that store the user with `AsyncLocalStorage.enterWith()`. All versions up to 1.9.9 did this. Node.js 24 was not affected.
+- **On Node.js 20 and 22, requests that were waiting for something right after the app had started could share a login**, at the moment an `AsyncLocalStorage` was used for the first time. They no longer do, whether they wait for their body, a hook, a middleware, the checks of a module or your own code. Only an app that may use its storage for the first time after ten minutes or 100,000 requests still needs one line at startup: see the [middleware guide](https://github.com/Moro-JS/moro/blob/main/docs/MIDDLEWARE_GUIDE.md#data-for-one-request-with-asynclocalstorage).
+- **A response hook could see another request's user** when the reply was given in the callback of a database connection that all requests share. It sees its own request's now, or none.
+
+### Docs
+
+- On the native engine a request is gone once it is answered: a response hook finds `headers`, `ip` and `query` only if something has read them before. That was always so, and the [middleware guide](https://github.com/Moro-JS/moro/blob/main/docs/MIDDLEWARE_GUIDE.md) says it now.
+
+### Upgrading
+
+- Please update soon if your app has guards of its own: the first problem above is in every earlier version we tested.
+- **If you have used `run(user, next)` behind an `await`**, as the guide of 1.9.9 showed it, change that middleware: the handler no longer gets the value. The [guide](https://github.com/Moro-JS/moro/blob/main/docs/MIDDLEWARE_GUIDE.md#data-for-one-request-with-asynclocalstorage) has the new example.
+- A middleware that pipes a stream into the response for the handler to write to has to call `next()`. Most do.
+- Everything else needs no change.
+
 ## [1.9.9] - 2026-12-27
 
 ### Changed
