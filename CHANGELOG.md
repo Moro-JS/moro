@@ -1,3 +1,19 @@
+## [1.9.11] - 2026-12-30
+
+### Changed
+
+- **`@morojs/engine` 1.4.5: a busy server on Linux needs less CPU**, with Node.js 24 or later for every request over HTTP/1.1 and every WebSocket message, and with any version for every new connection. In our tests that is up to 5% more requests or messages a second. Handlers, middleware and `AsyncLocalStorage` behave as before, and nothing has to be configured.
+- **Opening and closing a WebSocket takes less work** on the native engine, and leaves less for the garbage collector. With clients that connect, send ten messages and leave, a server handles 8% more messages a second than with 1.9.10, the new engine included.
+
+### Fixed
+
+- **Sockets that a custom id generator gave the same id**: a broadcast or a message to a room reached only the one that had connected last. It reaches all of them.
+- **Handlers that wait with an addon such as `deasync`**, which runs the event loop inside the handler: requests that came in meanwhile could be mixed up with the one that was waiting, or end the process. If your app does this, please update. Without such an addon nothing of this can happen.
+
+### Upgrading
+
+- Nothing has to be changed.
+
 ## [1.9.10] - 2026-12-28
 
 ### Changed
