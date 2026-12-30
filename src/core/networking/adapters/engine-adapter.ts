@@ -27,18 +27,32 @@ import { clientAddress, type ProxyTrust } from '../../http/utils/trust-proxy.js'
 const nsLogger = createFrameworkLogger('ENGINE_WS_NS');
 const connLogger = createFrameworkLogger('ENGINE_WS_CONN');
 
-// Random bytes for connection ids, drawn from a pool refilled in one call:
-// crypto.randomBytes(4) per upgrade was a CSPRNG call and a Buffer each.
-const ID_POOL = Buffer.allocUnsafe(4096);
-let idPoolOffset = ID_POOL.length;
+// Random bytes for connection ids, four of them each, drawn from a pool that is
+// filled and written out as hex in one go: crypto.randomBytes(4) per upgrade was
+// a CSPRNG call and a Buffer each.
+const ID_POOL_BYTES = 4096;
+let idPool = '';
+let idPoolOffset = 0;
 function randomIdSuffix(): string {
-  if (idPoolOffset + 4 > ID_POOL.length) {
-    crypto.randomFillSync(ID_POOL);
+  if (idPoolOffset === idPool.length) {
+    idPool = crypto.randomBytes(ID_POOL_BYTES).toString('hex');
     idPoolOffset = 0;
   }
-  const hex = ID_POOL.toString('hex', idPoolOffset, idPoolOffset + 4);
-  idPoolOffset += 4;
-  return hex;
+  return idPool.slice(idPoolOffset, (idPoolOffset += 8));
+}
+
+// The time in a connection id, the same text for all of one millisecond: when
+// clients come back in their thousands, writing it out was half of what an id
+// took.
+let idTimeAt = 0;
+let idTime = '';
+function idTimestamp(): string {
+  const now = Date.now();
+  if (now !== idTimeAt) {
+    idTimeAt = now;
+    idTime = now.toString(36);
+  }
+  return idTime;
 }
 
 // The handshake headers as the EngineRequest.headers getter builds them:
@@ -92,7 +106,7 @@ const VERIFY_REFUSED = 401;
 export class EngineWebSocketAdapter implements WebSocketAdapter {
   private server: any; // MoroEngineServer
   // Each namespace keeps the sockets that joined it (see
-  // EngineNamespaceWrapper.sockets); nothing is shared between namespaces.
+  // EngineNamespaceWrapper.members); nothing is shared between namespaces.
   private namespaces = new Map<string, EngineNamespaceWrapper>();
   // Every open socket, from the engine's open callback to its close callback,
   // including one whose namespace middleware has not given its verdict yet.
@@ -318,11 +332,14 @@ export class EngineWebSocketAdapter implements WebSocketAdapter {
     // namespace of its own is served by the default namespace, as on the ws
     // adapter. Query/hash are stripped so a client connecting to
     // `/name?token=…` still resolves to the `/name` namespace.
-    const nsPath = (path || '/').split(/[?#]/)[0] || '/';
+    // (The engine hands the path over without them.)
+    const asked = path || '/';
+    const nsPath =
+      (asked.includes('?') || asked.includes('#') ? asked.split(/[?#]/)[0] : asked) || '/';
     const ns =
       (this.namespaces.get(nsPath) as EngineNamespaceWrapper | undefined) ??
       this.getDefaultNamespaceImpl();
-    const connection = new EngineConnectionWrapper(this.server, wsId, id, path, ns.sockets, info);
+    const connection = new EngineConnectionWrapper(this.server, wsId, id, path, ns, info);
     // Known to the engine callbacks from here on. The socket joins its
     // namespace (and so starts receiving that namespace's broadcasts) in
     // handleConnection, once every middleware has passed.
@@ -410,7 +427,7 @@ export class EngineWebSocketAdapter implements WebSocketAdapter {
   }
 
   private generateId(): string {
-    return `${Date.now().toString(36)}-${(++this.connectionCounter).toString(36)}-${randomIdSuffix()}`;
+    return `${idTimestamp()}-${(++this.connectionCounter).toString(36)}-${randomIdSuffix()}`;
   }
 
   private getDefaultNamespaceImpl(): EngineNamespaceWrapper {
@@ -490,15 +507,36 @@ class EngineNamespaceWrapper implements WebSocketNamespace {
    * The sockets that have joined this namespace (passed its middleware): what
    * emit(), to(), except() and getSockets() here, and socket.broadcast and
    * socket.to() on one of them, reach. Rooms are a filter over this set, so a
-   * room name belongs to the namespace too.
+   * room name belongs to the namespace too. By the engine's number for the
+   * socket: an id is a string put together for each, and would have to be
+   * hashed and entered into V8's table of strings to be a key.
    */
-  readonly sockets = new Map<string, EngineConnectionWrapper>();
+  readonly members = new Map<number, EngineConnectionWrapper>();
+  private byId: Map<string, EngineConnectionWrapper> | undefined = undefined;
   private connectionHandlers: ((socket: WebSocketConnection) => void)[] = [];
   private middlewares: WebSocketMiddleware[] = [];
   private middlewareFailureLogged = false;
   private logger = nsLogger;
 
   constructor(private namespace: string) {}
+
+  /** The members by their ids: put together the first time it is asked for, and kept up from then on */
+  get sockets(): Map<string, EngineConnectionWrapper> {
+    let byId = this.byId;
+    if (byId === undefined) {
+      byId = this.byId = new Map();
+      for (const connection of this.members.values()) byId.set(connection.id, connection);
+    }
+    return byId;
+  }
+
+  // The socket closed. One that never joined (refused, or closed while its
+  // middleware was still running) has no entry of its own to remove.
+  leave(connection: EngineConnectionWrapper): void {
+    if (this.members.get(connection.wsId) !== connection) return;
+    this.members.delete(connection.wsId);
+    if (this.byId?.get(connection.id) === connection) this.byId.delete(connection.id);
+  }
 
   on(event: 'connection', handler: (socket: WebSocketConnection) => void): void {
     if (event === 'connection') this.connectionHandlers.push(handler);
@@ -538,7 +576,8 @@ class EngineNamespaceWrapper implements WebSocketNamespace {
     // The client went away, or a middleware closed the socket, while an
     // asynchronous middleware was running: there is nothing to join.
     if (!connection.connected) return;
-    this.sockets.set(connection.id, connection);
+    this.members.set(connection.wsId, connection);
+    this.byId?.set(connection.id, connection);
     // A throwing connection handler must not take down the socket/loop.
     for (const handler of this.connectionHandlers) {
       try {
@@ -613,38 +652,56 @@ class EngineNamespaceWrapper implements WebSocketNamespace {
   }
 
   emit(event: string, data: any): void {
-    for (const connection of this.sockets.values()) {
+    for (const connection of this.members.values()) {
       if (connection.connected) connection.emit(event, data);
     }
   }
 
   to(room: string | string[]): WebSocketEmitter {
-    return new EngineEmitterWrapper(this.sockets, {
+    return new EngineEmitterWrapper(this.members, {
       rooms: Array.isArray(room) ? room : [room],
     });
   }
 
   except(room: string | string[]): WebSocketEmitter {
-    return new EngineEmitterWrapper(this.sockets, {
+    return new EngineEmitterWrapper(this.members, {
       exceptRooms: Array.isArray(room) ? room : [room],
     });
   }
 
   getSockets(): WebSocketConnection[] {
     const result: WebSocketConnection[] = [];
-    for (const conn of this.sockets.values()) if (conn.connected) result.push(conn);
+    for (const conn of this.members.values()) if (conn.connected) result.push(conn);
     return result;
   }
 
   getConnectionCount(): number {
     let count = 0;
-    for (const conn of this.sockets.values()) if (conn.connected) count++;
+    for (const conn of this.members.values()) if (conn.connected) count++;
     return count;
   }
 
   use(middleware: WebSocketMiddleware): void {
     this.middlewares.push(middleware);
   }
+}
+
+type EventHandler = (data: any, callback?: (response?: any) => void) => void;
+type AnyHandler = (event: string, ...args: any[]) => void;
+interface Handlers {
+  message: EventHandler[] | undefined;
+  binary: EventHandler[] | undefined;
+  disconnect: Array<(reason?: any) => void> | undefined;
+  any: AnyHandler[] | undefined;
+  others: Map<string, EventHandler[]> | undefined;
+}
+
+// `list` with `handler` behind the others. (The first one makes a list of one:
+// pushed onto an empty one it would have room for sixteen more.)
+function withOneMore<Handler>(list: Handler[] | undefined, handler: Handler): Handler[] {
+  if (list === undefined) return [handler];
+  list.push(handler);
+  return list;
 }
 
 class EngineConnectionWrapper implements WebSocketConnection {
@@ -666,26 +723,30 @@ class EngineConnectionWrapper implements WebSocketConnection {
   // the empty values.
   private _lazy: boolean;
   private rooms = new Set<string>();
-  private eventHandlers = new Map<
-    string,
-    Array<(data: any, callback?: (response?: any) => void) => void>
-  >();
-  private anyHandlers: Array<(event: string, ...args: any[]) => void> = [];
-  // The 'message' and 'binary' handler lists, kept at hand: a raw text or a
-  // binary frame reaches them without a map lookup per frame.
-  private messageHandlers: Array<(data: any, callback?: (response?: any) => void) => void> = [];
-  private binaryHandlers: Array<(data: any, callback?: (response?: any) => void) => void> = [];
-  private disconnectHandlers: Array<(reason?: any) => void> = [];
+  // The handlers, each list made when there is one for it: a socket has them
+  // for two or three events, and a list or a map made for every kind was most of
+  // what a connection left for the garbage collector. ('message' and 'binary'
+  // have their own because a raw text or a binary frame then reaches them
+  // without a map lookup. In an object of their own, so that they are the same
+  // for a wrapper somebody makes with the socket as its prototype.)
+  private handlers: Handlers = {
+    message: undefined,
+    binary: undefined,
+    disconnect: undefined,
+    any: undefined,
+    others: undefined,
+  };
   private logger = connLogger;
   private _ip: string;
 
   constructor(
     private server: any,
-    private wsId: number,
+    /** The engine's number for this socket */
+    public readonly wsId: number,
     public readonly id: string,
     public readonly path: string,
-    // The joined sockets of the namespace this connection was routed to
-    private peers: Map<string, EngineConnectionWrapper>,
+    // The one this connection was routed to
+    private namespace: EngineNamespaceWrapper,
     handshake?: { ip: string; flat?: string[] | undefined; query?: string }
   ) {
     // Handshake snapshot (captured before the upgrade invalidated the reqId):
@@ -755,22 +816,29 @@ class EngineConnectionWrapper implements WebSocketConnection {
     return { query: this.query, headers: this.headers, address: this.ip };
   }
 
-  on(event: string, handler: (data: any, callback?: (response?: any) => void) => void): void {
-    if (event === 'disconnect') {
-      this.disconnectHandlers.push(handler as any);
-      return;
+  on(event: string, handler: EventHandler): void {
+    const list = this.handlers;
+    if (event === 'message') {
+      list.message = withOneMore(list.message, handler);
+    } else if (event === 'binary') {
+      list.binary = withOneMore(list.binary, handler);
+    } else if (event === 'disconnect') {
+      list.disconnect = withOneMore(list.disconnect, handler);
+    } else {
+      const others = (list.others ??= new Map());
+      others.set(event, withOneMore(others.get(event), handler));
     }
-    let handlers = this.eventHandlers.get(event);
-    if (!handlers) {
-      handlers =
-        event === 'message' ? this.messageHandlers : event === 'binary' ? this.binaryHandlers : [];
-      this.eventHandlers.set(event, handlers);
-    }
-    handlers.push(handler);
   }
 
-  onAny(handler: (event: string, ...args: any[]) => void): void {
-    this.anyHandlers.push(handler);
+  onAny(handler: AnyHandler): void {
+    this.handlers.any = withOneMore(this.handlers.any, handler);
+  }
+
+  // The handlers of the event an envelope names
+  private handlersOf(event: string): EventHandler[] | undefined {
+    if (event === 'message') return this.handlers.message;
+    if (event === 'binary') return this.handlers.binary;
+    return this.handlers.others?.get(event);
   }
 
   emit(event: string, data: any): void {
@@ -821,8 +889,14 @@ class EngineConnectionWrapper implements WebSocketConnection {
   /** Raw namespace: a text frame reaches the 'message' handlers verbatim */
   handleRawText(text: string): void {
     if (!this.connected) return;
-    for (const handler of this.anyHandlers) this.runHandlerWithTwo(handler, 'message', text);
-    for (const handler of this.messageHandlers) this.runHandler(handler, text);
+    // (Looked at one after the other: the first may add to the second.)
+    const { handlers } = this;
+    if (handlers.any !== undefined) {
+      for (const handler of handlers.any) this.runHandlerWithTwo(handler, 'message', text);
+    }
+    if (handlers.message !== undefined) {
+      for (const handler of handlers.message) this.runHandler(handler, text);
+    }
   }
 
   // A user handler throwing must not kill the connection, skip sibling
@@ -865,20 +939,26 @@ class EngineConnectionWrapper implements WebSocketConnection {
       ? (response?: any) => this.emit(`${event}:response`, response)
       : undefined;
 
-    for (const handler of this.anyHandlers) this.runHandlerWithTwo(handler, event, eventData);
-    const handlers = this.eventHandlers.get(event);
+    const { any } = this.handlers;
+    if (any !== undefined) {
+      for (const handler of any) this.runHandlerWithTwo(handler, event, eventData);
+    }
+    const handlers = this.handlersOf(event);
     if (handlers) {
       for (const handler of handlers) this.runHandlerWithTwo(handler, eventData, callback);
     }
   }
 
   handleBinary(data: any): void {
-    if (!this.connected) return;
-    for (const handler of this.binaryHandlers) this.runHandler(handler, data);
+    const { binary } = this.handlers;
+    if (!this.connected || binary === undefined) return;
+    for (const handler of binary) this.runHandler(handler, data);
   }
 
   handleDisconnect(reason?: any): void {
-    for (const handler of this.disconnectHandlers) this.runHandler(handler, reason);
+    const { disconnect } = this.handlers;
+    if (disconnect === undefined) return;
+    for (const handler of disconnect) this.runHandler(handler, reason);
   }
 
   join(room: string | string[]): void {
@@ -909,34 +989,32 @@ class EngineConnectionWrapper implements WebSocketConnection {
 
   // Emit to the members of the room(s) in this socket's namespace
   to(room: string | string[]): WebSocketEmitter {
-    return new EngineEmitterWrapper(this.peers, {
+    return new EngineEmitterWrapper(this.namespace.members, {
       rooms: Array.isArray(room) ? room : [room],
     });
   }
 
   // Emit to everyone in this socket's namespace except this socket
   get broadcast(): WebSocketEmitter {
-    return new EngineEmitterWrapper(this.peers, { exceptId: this.id });
+    return new EngineEmitterWrapper(this.namespace.members, { exceptSocket: this.wsId });
   }
 
-  // The socket closed: it is no longer a member of its namespace. A socket
-  // that never joined (refused, or closed while its middleware was still
-  // running) has no entry of its own to remove.
+  // The socket closed: it is no longer a member of its namespace.
   leaveNamespace(): void {
-    if (this.peers.get(this.id) === this) this.peers.delete(this.id);
+    this.namespace.leave(this);
   }
 }
 
 class EngineEmitterWrapper implements WebSocketEmitter {
   constructor(
-    private connections: Map<string, EngineConnectionWrapper>,
-    private filter: { rooms?: string[]; exceptRooms?: string[]; exceptId?: string }
+    private connections: Map<number, EngineConnectionWrapper>,
+    private filter: { rooms?: string[]; exceptRooms?: string[]; exceptSocket?: number }
   ) {}
 
   emit(event: string, data: any): void {
     for (const conn of this.connections.values()) {
       if (!conn.connected) continue;
-      if (this.filter.exceptId && conn.id === this.filter.exceptId) continue;
+      if (conn.wsId === this.filter.exceptSocket) continue;
       if (this.filter.rooms && !this.filter.rooms.some(r => conn.isInRoom(r))) continue;
       if (this.filter.exceptRooms && this.filter.exceptRooms.some(r => conn.isInRoom(r))) continue;
       conn.emit(event, data);

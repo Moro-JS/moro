@@ -4,6 +4,7 @@
 // and one that does not (before 1.4.1) must look the same from a handler: every
 // expectation here holds on both.
 import { describe, it, expect, afterEach } from '@jest/globals';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import net from 'node:net';
 import { createApp } from '../../src/index.js';
@@ -286,5 +287,224 @@ describeEngine('Engine WebSocket: many frames in one segment', () => {
     await until(() => c.frames.length === all.length);
     expect(events).toEqual(['2', '3', 'off', '5']);
     expect(responses).toEqual(['first', '7']);
+  });
+
+  it('a socket that is in no room and has no handler: asked, told to leave and closed', async () => {
+    const seen: any = {};
+    const open = await start(() => {});
+    const ns = app.core.getWebSocketAdapter().createNamespace('/bare');
+    ns.on('connection', (socket: any) => {
+      seen.socket = socket;
+      seen.rooms = [...socket.getRooms()];
+      seen.in = socket.isInRoom('any');
+      socket.leave('any');
+      socket.leave(['one', 'two']);
+    });
+    const c = await open('/bare');
+    await until(() => seen.socket);
+    expect(seen.rooms).toEqual([]);
+    expect(seen.in).toBe(false);
+    // Frames nobody has a handler for
+    c.send(
+      event('message', 1),
+      event('other', 2),
+      frame(BINARY, 'x'),
+      text('no envelope'),
+      text('[]')
+    );
+    // Socket.IO has the rooms of a socket under this name
+    expect(seen.socket.rooms).toEqual(new Set());
+    seen.socket.join('a');
+    seen.socket.join(['b', 'c']);
+    seen.socket.leave('b');
+    expect(seen.socket.rooms).toEqual(new Set(['a', 'c']));
+    expect(seen.socket.getRooms()).toEqual(new Set(['a', 'c']));
+    expect(seen.socket.getRooms()).not.toBe(seen.socket.rooms);
+    expect([seen.socket.isInRoom('a'), seen.socket.isInRoom('b')]).toEqual([true, false]);
+    c.socket.end();
+    await until(() => !seen.socket.connected);
+  });
+
+  it('several handlers for each event, added at any time, are called in that order', async () => {
+    const seen: string[] = [];
+    const open = await start(() => {});
+    const ns = app.core.getWebSocketAdapter().createNamespace('/many');
+    ns.on('connection', (socket: any) => {
+      for (const n of [1, 2]) {
+        for (const name of ['message', 'binary', 'chat', 'disconnect']) {
+          socket.on(name, (data: any) =>
+            seen.push(`${name}${n} ${name === 'disconnect' ? '' : data}`)
+          );
+        }
+        socket.onAny((name: string, data: any) => seen.push(`any${n} ${name} ${data}`));
+      }
+      socket.on('grow', () => {
+        socket.on('chat', (data: any) => seen.push(`chat3 ${data}`));
+        socket.on('new', (data: any) => seen.push(`new ${data}`));
+      });
+    });
+    const c = await open('/many');
+    c.send(
+      event('message', 'a'),
+      frame(BINARY, 'b'),
+      event('chat', 'c'),
+      event('grow', 'd'),
+      event('chat', 'e'),
+      event('new', 'f')
+    );
+    await until(() => seen.includes('new f'));
+    c.socket.end();
+    await until(() => seen.includes('disconnect2 '));
+    expect(seen).toEqual([
+      'any1 message a',
+      'any2 message a',
+      'message1 a',
+      'message2 a',
+      'binary1 [object ArrayBuffer]',
+      'binary2 [object ArrayBuffer]',
+      'any1 chat c',
+      'any2 chat c',
+      'chat1 c',
+      'chat2 c',
+      'any1 grow d',
+      'any2 grow d',
+      'any1 chat e',
+      'any2 chat e',
+      'chat1 e',
+      'chat2 e',
+      'chat3 e',
+      'any1 new f',
+      'any2 new f',
+      'new f',
+      'disconnect1 ',
+      'disconnect2 ',
+    ]);
+  });
+
+  it('a socket that the application copies, wraps, changes or looks up by its id', async () => {
+    const sockets: any[] = [];
+    const seen: string[] = [];
+    const open = await start(app => app.websocket('/raw', { connection() {} }, { raw: true }));
+    const adapter = app.core.getWebSocketAdapter();
+    const ns = adapter.createNamespace('/looked');
+    ns.on('connection', (socket: any) => {
+      sockets.push(socket);
+      // A wrapper with the socket behind it, as some helpers make one
+      const wrapper = Object.create(socket);
+      wrapper.on('chat', (data: any) => seen.push(`chat ${data}`));
+      wrapper.onAny((name: string) => seen.push(`any ${name}`));
+      wrapper.on('disconnect', () => seen.push('gone'));
+      wrapper.join('through the wrapper');
+    });
+    const a = await open('/looked');
+    await until(() => sockets.length === 1);
+    // Asked for the first time with one member, and kept up from then on
+    expect([...ns.sockets.keys()]).toEqual([sockets[0].id]);
+    const b = await open('/looked');
+    await until(() => sockets.length === 2);
+    expect([...ns.sockets]).toEqual(sockets.map(s => [s.id, s]));
+    expect(ns.sockets.get(sockets[1].id)).toBe(sockets[1]);
+
+    a.send(event('chat', 1));
+    await until(() => seen.length === 2);
+    expect(seen).toEqual(['any chat', 'chat 1']);
+    expect(sockets[0].isInRoom('through the wrapper')).toBe(true);
+
+    expect({ ...sockets[0] }.rooms).toBe(sockets[0].rooms);
+    sockets[0].rooms = new Set(['set by hand']);
+    expect(sockets[0].isInRoom('set by hand')).toBe(true);
+    ns.to('set by hand').emit('told', 2);
+    await until(() => a.frames.length === 1);
+
+    a.socket.end();
+    await until(() => seen.includes('gone'));
+    expect([...ns.sockets.keys()]).toEqual([sockets[1].id]);
+    expect(ns.getSockets()).toEqual([sockets[1]]);
+    b.socket.end();
+    await until(() => ns.sockets.size === 0);
+
+    // The first handler for an event, added while a frame of it is delivered
+    const raw = adapter.createNamespace('/raw');
+    raw.on('connection', (socket: any) => {
+      let added = false;
+      socket.onAny(() => {
+        if (!added) socket.on('message', (data: any) => seen.push(`message ${data}`));
+        added = true;
+      });
+    });
+    const c = await open('/raw');
+    c.send(text('one'), text('two'));
+    await until(() => seen.includes('message two'));
+    expect(seen.slice(-2)).toEqual(['message one', 'message two']);
+  });
+
+  it('ids are unique, and sockets that are given the same one are still two', async () => {
+    const sockets: any[] = [];
+    const open = await start(() => {});
+    const adapter = app.core.getWebSocketAdapter();
+    const ns = adapter.createNamespace('/ids');
+    ns.on('connection', (socket: any) => {
+      sockets.push(socket);
+      socket.on('all', (data: any) => ns.emit('told', data));
+      socket.on('others', (data: any) => socket.broadcast.emit('told', data));
+    });
+    const first = await Promise.all(Array.from({ length: 40 }, () => open('/ids')));
+    await until(() => sockets.length === 40);
+    expect(new Set(sockets.map(s => s.id)).size).toBe(40);
+    for (const s of sockets) expect(s.id).toMatch(/^[0-9a-z]+-[0-9a-z]+-[0-9a-f]{8}$/);
+    // (Read off the socket as any field is)
+    expect({ ...sockets[0] }.id).toBe(sockets[0].id);
+    first.forEach(c => c.socket.end());
+    await until(() => sockets.every(s => !s.connected));
+
+    adapter.setCustomIdGenerator(() => 'the same');
+    sockets.length = 0;
+    const [a, b, c] = [await open('/ids'), await open('/ids'), await open('/ids')];
+    await until(() => sockets.length === 3);
+    expect(sockets.map(s => s.id)).toEqual(['the same', 'the same', 'the same']);
+    // (By their id there is one of them, the last.)
+    expect([...ns.sockets]).toEqual([['the same', sockets[2]]]);
+    const told = (x: any) => x.frames.map((f: any) => JSON.parse(String(f.payload)).data);
+    a.send(event('all', 1));
+    await until(() => [a, b, c].every(x => x.frames.length === 1));
+    b.send(event('others', 2));
+    await until(() => a.frames.length === 2 && c.frames.length === 2);
+    c.socket.end();
+    await until(() => sockets.some(s => !s.connected));
+    a.send(event('all', 3));
+    await until(() => a.frames.length === 3 && b.frames.length === 2);
+    expect([told(a), told(b), told(c)]).toEqual([
+      [1, 2, 3],
+      [1, 3],
+      [1, 2],
+    ]);
+  });
+
+  it('what one socket enters in an AsyncLocalStorage is not there for another, however many send at once', async () => {
+    const storage = new AsyncLocalStorage<string>();
+    const found: any[] = [];
+    const open = await start(app =>
+      app.websocket(
+        '/als',
+        {
+          message: async (socket: any, data: string) => {
+            const before = storage.getStore();
+            storage.enterWith(data);
+            await null;
+            found.push([before, storage.getStore() === data]);
+            socket.send(data);
+          },
+        },
+        { raw: true }
+      )
+    );
+    const all = await Promise.all(Array.from({ length: 20 }, () => open('/als')));
+    for (let round = 1; round <= 5; round++) {
+      all.forEach((c, i) => c.send(text(`${round}:${i}`)));
+      await until(() => all.every(c => c.frames.length === round));
+      all.forEach((c, i) => expect(String(c.frames[round - 1].payload)).toBe(`${round}:${i}`));
+    }
+    expect(found).toHaveLength(100);
+    expect(found.every(([before, own]) => before === undefined && own)).toBe(true);
   });
 });

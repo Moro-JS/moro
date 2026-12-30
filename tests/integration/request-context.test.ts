@@ -134,6 +134,39 @@ async function oneByOne(port: number, h2: boolean): Promise<string[]> {
   return seen;
 }
 
+/**
+ * Each on a connection of its own, all of them in the same moment: a server that
+ * is busy serves them in one go. Four times over the same connections, which
+ * then belong to somebody else.
+ */
+async function allAtOnce(port: number): Promise<{ seen: string[]; expected: string[] }> {
+  const sockets = Array.from({ length: 28 }, () => net.connect(port, '127.0.0.1'));
+  await Promise.all(sockets.map(socket => once(socket, 'connect')));
+  const seen: string[] = [];
+  const expected: string[] = [];
+  for (let round = 0; round < 4; round++) {
+    const asked = sockets.map((_, i) => MIXED[(i + round) % MIXED.length]!);
+    const answers = sockets.map(
+      socket =>
+        new Promise<string>(resolve => {
+          let got = '';
+          socket.removeAllListeners('data').on('data', d => {
+            got += d;
+            if (usersIn(got).length > 0) resolve(usersIn(got).join());
+          });
+        })
+    );
+    sockets.forEach((socket, i) => {
+      const [path, user] = asked[i]!;
+      socket.write(wire(path, user && `${user}${i}`));
+      expected.push(user ? `${user}${i}` : 'nobody');
+    });
+    seen.push(...(await Promise.all(answers)));
+  }
+  sockets.forEach(socket => socket.destroy());
+  return { seen, expected };
+}
+
 for (const engine of ['moro', 'node']) {
   (engine === 'moro' ? describeEngine : describe)(`request context (${engine})`, () => {
     it('ends with the request: the next one, on another connection, has none of it', async () => {
@@ -143,6 +176,11 @@ for (const engine of ['moro', 'node']) {
         seen.push(...usersIn(await exchange(port, wire(path, user, true))));
       }
       expect(seen).toEqual(EXPECTED);
+    });
+
+    it.each(PLACES)("is one client's own, however many ask at the same moment, %s", async place => {
+      const { seen, expected } = await allAtOnce(await start({ engine }, place));
+      expect(seen).toEqual(expected);
     });
 
     // (On Node's own server too, which before Node 24 has one context for a
